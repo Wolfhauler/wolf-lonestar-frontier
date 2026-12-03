@@ -5,6 +5,7 @@ using Robust.Shared.Map;
 using Robust.Shared.Map.Components;
 using Robust.Shared.Physics;
 using Robust.Shared.Physics.Collision.Shapes;
+using Robust.Shared.Physics.Components;
 using Content.Shared.Shuttles.Components; // Frontier
 using System.Diagnostics;
 namespace Content.Server.Shuttles.Systems;
@@ -71,7 +72,8 @@ public sealed partial class DockingSystem
         EntityCoordinates coordinates,
         Angle angle,
         bool fallback = true,
-        DockType dockType = DockType.Airlock) // Frontier
+        DockType dockType = DockType.Airlock, // Frontier
+        string? priorityTag = null) // Triad: prefer a berth flagged for this traffic, see the fallback
     {
         var targetGridAngle = _transform.GetWorldRotation(stationUid).Reduced();
 
@@ -151,11 +153,11 @@ public sealed partial class DockingSystem
             // If it's a map check no hard collidable anchored entities overlap
             if (isMap)
             {
-                var localTiles = _mapSystem.GetLocalTilesEnumerator(gridEntity.Owner, gridEntity.Comp, aabb);
+                var localTiles = _mapSystem.GetLocalTilesIntersecting(gridEntity.Owner, gridEntity.Comp, aabb);
 
                 while (localTiles.MoveNext(out var tile))
                 {
-                    var anchoredEnumerator = _mapSystem.GetAnchoredEntitiesEnumerator(gridEntity.Owner, gridEntity.Comp, tile.GridIndices);
+                    var anchoredEnumerator = _mapSystem.GetAnchoredEntities(gridEntity.Owner, gridEntity.Comp, tile.GridIndices);
 
                     while (anchoredEnumerator.MoveNext(out var anc))
                     {
@@ -170,11 +172,32 @@ public sealed partial class DockingSystem
                     }
                 }
             }
-            // If it's not a map check it doesn't overlap the grid.
+            // If it's not a map then we're docking onto another grid; ensure we don't overlap either tiles OR
+            // anchored hard-collidable entities on that grid. Previously this only checked tiles which could
+            // miss walls/fixtures and allow clipping.
             else
             {
+                // First reject if any solid tiles intersect.
                 if (_mapSystem.GetLocalTilesIntersecting(gridEntity.Owner, gridEntity.Comp, aabb).Any())
                     return false;
+
+                // Additionally scan anchored entities on intersecting tiles and reject if any hard colliders are present.
+                var localTiles = _mapSystem.GetLocalTilesIntersecting(gridEntity.Owner, gridEntity.Comp, aabb);
+                while (localTiles.MoveNext(out var tile))
+                {
+                    var anchoredEnumerator = _mapSystem.GetAnchoredEntities(gridEntity.Owner, gridEntity.Comp, tile.GridIndices);
+                    while (anchoredEnumerator.MoveNext(out var anc))
+                    {
+                        if (!_physicsQuery.TryGetComponent(anc, out var physics) ||
+                            !physics.CanCollide ||
+                            !physics.Hard)
+                        {
+                            continue;
+                        }
+
+                        return false;
+                    }
+                }
             }
         }
 

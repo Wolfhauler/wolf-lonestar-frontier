@@ -1,38 +1,27 @@
-using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Numerics;
-using Content.Server._NF.GameTicking.Events;
-using Content.Server._NF.GC.Components;
 using Content.Server._NF.PublicTransit.Components;
-using Content.Server._NF.PublicTransit.Prototypes;
-using Content.Server._NF.SectorServices;
-using Content.Server._NF.Station.Systems;
 using Content.Server.Chat.Systems;
-using Content.Server.DeviceNetwork.Systems;
 using Content.Server.GameTicking;
-using Content.Server.Maps;
-using Content.Server.Screens.Components;
+using Content.Server.Power.Components;
 using Content.Server.Shuttles.Components;
 using Content.Server.Shuttles.Events;
 using Content.Server.Shuttles.Systems;
-using Content.Server.Station.Components;
-using Content.Server.Station.Systems;
+using Content.Shared.Chat; // Einstein Engines - Languages
+using Content.Shared.GameTicking;
 using Content.Shared._NF.CCVar;
 using Content.Shared._NF.PublicTransit;
-using Content.Shared._NF.PublicTransit.Components;
-using Content.Shared.DeviceNetwork;
-using Content.Shared.DeviceNetwork.Components;
-using Content.Shared.Examine;
-using Content.Shared.Random.Helpers;
 using Content.Shared.Shuttles.Components;
+using Content.Shared.Tiles;
 using Robust.Server.GameObjects;
+using Robust.Shared.Audio;
+using Robust.Shared.Audio.Systems;
 using Robust.Shared.Configuration;
-using Robust.Shared.EntitySerialization.Systems;
-using Robust.Shared.Map.Components;
-using Robust.Shared.Prototypes;
-using Robust.Shared.Random;
-using Robust.Shared.Spawners;
+using Robust.Shared.Map;
 using Robust.Shared.Timing;
+using TimedDespawnComponent = Robust.Shared.Spawners.TimedDespawnComponent;
+using Content.Server._NF.Station.Systems;
+using Robust.Shared.EntitySerialization.Systems;
 using Robust.Shared.Utility;
 
 namespace Content.Server._NF.PublicTransit;
@@ -40,52 +29,75 @@ namespace Content.Server._NF.PublicTransit;
 /// <summary>
 /// If enabled, spawns a public trasnport grid as definied by cvar, to act as an automatic transit shuttle between designated grids
 /// </summary>
-public sealed class PublicTransitSystem : EntitySystem
+public sealed partial class PublicTransitSystem : EntitySystem
 {
-    [Dependency] private readonly IConfigurationManager _cfgManager = default!;
-    [Dependency] private readonly IGameTiming _timing = default!;
-    [Dependency] private readonly GameTicker _ticker = default!;
-    [Dependency] private readonly MapSystem _map = default!;
-    [Dependency] private readonly MapLoaderSystem _loader = default!;
-    [Dependency] private readonly ShuttleSystem _shuttles = default!;
-    [Dependency] private readonly ChatSystem _chat = default!;
-    [Dependency] private readonly MetaDataSystem _meta = default!;
-    [Dependency] private readonly StationRenameWarpsSystems _renameWarps = default!;
-    [Dependency] private readonly IPrototypeManager _proto = default!;
-    [Dependency] private readonly StationSystem _station = default!;
-    [Dependency] private readonly AppearanceSystem _appearance = default!;
-    [Dependency] private readonly DeviceNetworkSystem _deviceNetwork = default!;
-    [Dependency] private readonly SectorServiceSystem _sectorService = default!;
-    [Dependency] private readonly IRobustRandom _random = default!;
+    [Dependency] private IConfigurationManager _cfgManager = default!;
+    [Dependency] private IGameTiming _timing = default!;
+    [Dependency] private GameTicker _ticker = default!;
+    [Dependency] private MapSystem _map = default!;
+    [Dependency] private MapLoaderSystem _loader = default!;
+    [Dependency] private ShuttleSystem _shuttles = default!;
+    [Dependency] private ChatSystem _chat = default!;
+    [Dependency] private MetaDataSystem _meta = default!;
+    [Dependency] private StationRenameWarpsSystems _renameWarps = default!;
+    [Dependency] private DockingSystem _dockSystem = default!;
+    [Dependency] private TransformSystem _transform = default!;
+    [Dependency] private SharedAppearanceSystem _appearance = default!;
+    [Dependency] private SharedAudioSystem _audio = default!;
 
     /// <summary>
     /// If enabled then spawns the bus and sets up the bus line.
     /// </summary>
     public bool Enabled { get; private set; }
+    public float FlyTime = 50f;
 
-    private TimeSpan _hyperspaceTimePerRoute = TimeSpan.FromSeconds(10);
-    private const float ShuttleSpawnBuffer = 4f;
-    private const ushort TransitShuttleScreenFrequency = 10000;
+    /// <summary>
+    /// How long before departure the boarding call goes out.
+    /// </summary>
+    // Triad: wait_time defaults to 40s, so this leaves a reasonable window to actually get aboard.
+    private static readonly TimeSpan DepartureWarning = TimeSpan.FromSeconds(20);
+
+    /// <summary>
+    /// The PriorityDock tag mappers put on a berth reserved for the bus.
+    /// </summary>
+    // Triad: this string was written out at four separate call sites, and the arrival path had already
+    // been caught missing it once.
+    public const string BerthTag = "DockTransit";
+
+    public int Counter = 0;
+    public List<EntityUid> StationList = new();
 
     public override void Initialize()
     {
         base.Initialize();
 
-        SubscribeLocalEvent<StationTransitComponent, ComponentStartup>(OnStationStartup);
-        SubscribeLocalEvent<StationTransitComponent, ComponentRemove>(OnStationRemove);
+        SubscribeLocalEvent<StationTransitComponent, MapInitEvent>(OnStationStartup);
+        SubscribeLocalEvent<StationTransitComponent, ComponentShutdown>(OnStationShutdown);
+        SubscribeLocalEvent<TransitShuttleComponent, ComponentStartup>(OnShuttleStartup);
+        SubscribeLocalEvent<TransitShuttleComponent, EntityUnpausedEvent>(OnShuttleUnpaused);
         SubscribeLocalEvent<TransitShuttleComponent, FTLCompletedEvent>(OnShuttleArrival);
         SubscribeLocalEvent<TransitShuttleComponent, FTLTagEvent>(OnShuttleTag);
-        SubscribeLocalEvent<PublicTransitVisualsComponent, MapInitEvent>(OnPublicTransitVisualsInit);
-        SubscribeLocalEvent<BusScheduleComponent, ExaminedEvent>(OnScheduleExamined);
-        SubscribeLocalEvent<StationsGeneratedEvent>(OnStationsGenerated);
+        SubscribeLocalEvent<RoundStartedEvent>(OnRoundStart);
 
         Enabled = _cfgManager.GetCVar(NFCCVars.PublicTransit);
+        FlyTime = _cfgManager.GetCVar(NFCCVars.PublicTransitFlyTime);
+        Counter = 0;
+        StationList.Clear();
         _cfgManager.OnValueChanged(NFCCVars.PublicTransit, SetTransit);
+        _cfgManager.OnValueChanged(NFCCVars.PublicTransitFlyTime, SetFly);
+    }
+
+    public void OnRoundStart(RoundStartedEvent args)
+    {
+        Counter = 0;
+        if (Enabled)
+            SetupPublicTransit();
     }
 
     public override void Shutdown()
     {
         base.Shutdown();
+        _cfgManager.UnsubValueChanged(NFCCVars.PublicTransitFlyTime, SetFly);
         _cfgManager.UnsubValueChanged(NFCCVars.PublicTransit, SetTransit);
     }
 
@@ -93,318 +105,172 @@ public sealed class PublicTransitSystem : EntitySystem
     /// <summary>
     /// Hardcoded snippit to intercept FTL events. It catches the transit shuttle and ensures its looking for the "DockTransit" priority dock.
     /// </summary>
-    private void OnShuttleTag(Entity<TransitShuttleComponent> ent, ref FTLTagEvent args)
+    private void OnShuttleTag(EntityUid uid, TransitShuttleComponent component, ref FTLTagEvent args)
     {
         if (args.Handled)
             return;
 
         // Just saves mappers forgetting, or ensuring that a non-standard grid forced to be a bus will prioritize the "DockTransit" tagged docks
-        args.Tag = ent.Comp.DockTag;
         args.Handled = true;
-    }
-
-    private void OnPublicTransitVisualsInit(Entity<PublicTransitVisualsComponent> ent, ref MapInitEvent args)
-    {
-        TrySetGridVisuals(ent);
-    }
-
-    private bool TrySetGridVisuals(Entity<PublicTransitVisualsComponent> ent)
-    {
-        if (!TryComp(ent, out TransformComponent? xform))
-            return false;
-
-        PublicTransitRoutePrototype? transitRoute;
-
-        // Exception: if this is a route-dedicated bus schedule, just get its route's livery colour
-        if (TryComp(ent, out BusScheduleComponent? comp)
-            && comp.RouteId != null
-            && _proto.TryIndex(comp.RouteId, out transitRoute))
-        {
-            _appearance.SetData(ent, PublicTransitVisuals.Livery, transitRoute.LiveryColor);
-            return true;
-        }
-
-        // Otherwise, check the grid we're on.
-        if (TryComp(xform.GridUid, out TransitShuttleComponent? transitShuttle)
-            && _proto.TryIndex(transitShuttle.RouteId, out transitRoute))
-        {
-            _appearance.SetData(ent, PublicTransitVisuals.Livery, transitRoute.LiveryColor);
-            return true;
-        }
-        else if (TryComp(xform.GridUid, out StationTransitComponent? stationTransit)
-            && stationTransit.Routes.Count > 0
-            && _proto.TryIndex(stationTransit.Routes.First().Key, out transitRoute))
-        {
-            _appearance.SetData(ent, PublicTransitVisuals.Livery, transitRoute.LiveryColor);
-            return true;
-        }
-
-        return false;
-    }
-
-    private void OnScheduleExamined(Entity<BusScheduleComponent> ent, ref ExaminedEvent args)
-    {
-        if (!args.IsInDetailsRange)
-            return;
-
-        using (args.PushGroup(nameof(BusScheduleComponent)))
-        {
-            if (!TryComp(ent, out TransformComponent? xform)
-                || xform.GridUid == null)
-            {
-                args.PushMarkup(Loc.GetString("bus-schedule-no-bus"));
-                return;
-            }
-
-            if (TryComp<TransitShuttleComponent>(xform.GridUid, out var transitShuttle))
-            {
-                // This is a bus, it only serves one route - even if the schedule is for a different route, give our info.
-                PrintBusSchedule(transitShuttle.RouteId, (xform.GridUid.Value, transitShuttle), ref args);
-            }
-            else if (TryComp<StationTransitComponent>(xform.GridUid, out var stationTransit))
-            {
-                // Get the route associated with this grid.
-                if (stationTransit.Routes.Count <= 0)
-                {
-                    args.PushMarkup(Loc.GetString("bus-schedule-no-bus"));
-                    return;
-                }
-
-                var route = ent.Comp.RouteId;
-                if (route == null)
-                {
-                    route = stationTransit.Routes.First().Key;
-                }
-                else if (!stationTransit.Routes.ContainsKey(route.Value))
-                {
-                    args.PushMarkup(Loc.GetString("bus-schedule-no-buses-on-route"));
-                    return;
-                }
-
-                PrintStationSchedule(route.Value, xform.GridUid.Value, ref args);
-            }
-            else
-            {
-                // If any of the above have failed, or if no case was met, this thing isn't a bus and doesn't have bus service.
-                args.PushMarkup(Loc.GetString("bus-schedule-no-bus"));
-                return;
-            }
-        }
-    }
-
-    private void PrintBusSchedule(ProtoId<PublicTransitRoutePrototype> route, Entity<TransitShuttleComponent> grid, ref ExaminedEvent args)
-    {
-        if (!TryComp<SectorPublicTransitComponent>(_sectorService.GetServiceEntity(), out var sectorPublicTransit)
-            || !sectorPublicTransit.Routes.TryGetValue(route, out var routeData)
-            || !routeData.StopIndicesByGrid.TryGetValue(grid.Comp.CurrentGrid, out var destInfo))
-        {
-            args.PushMarkup(Loc.GetString("bus-schedule-no-stops-on-route"));
-            return;
-        }
-
-        FormattedMessage message = new();
-        message.AddMarkupPermissive(Loc.GetString("bus-schedule-arrival-header"));
-
-        var arrivalTime = grid.Comp.NextTransfer - _timing.CurTime + routeData.Prototype.TravelTime;
-        // On the way to the next grid
-        int maxIndex = routeData.GridStops.Count;
-        if (HasComp<FTLComponent>(grid))
-        {
-            var nextStopArrival = arrivalTime - routeData.Prototype.WaitTime - routeData.Prototype.TravelTime;
-            message.PushNewline();
-            if (nextStopArrival.TotalSeconds >= 1)
-                message.AddMarkupPermissive(Loc.GetString("bus-schedule-arrival", ("station", Name(grid.Comp.CurrentGrid)), ("time", nextStopArrival.ToString(@"hh\:mm\:ss"))));
-            else
-                message.AddMarkupPermissive(Loc.GetString("bus-schedule-arrival-now", ("station", Name(grid.Comp.CurrentGrid))));
-            maxIndex -= 1; // Don't double count the furthest index.
-        }
-
-        for (int i = 1; i <= maxIndex; i++)
-        {
-            var stopUid = routeData.GridStops.GetValueAtIndex((destInfo.stopIndex + i) % routeData.GridStops.Count);
-
-            message.PushNewline();
-            if (arrivalTime.TotalSeconds >= 1)
-                message.AddMarkupPermissive(Loc.GetString("bus-schedule-arrival", ("station", Name(stopUid)), ("time", arrivalTime.ToString(@"hh\:mm\:ss"))));
-            else
-                message.AddMarkupPermissive(Loc.GetString("bus-schedule-arrival-now", ("station", Name(stopUid))));
-            arrivalTime += routeData.Prototype.TravelTime + routeData.Prototype.WaitTime;
-        }
-        args.PushMessage(message);
-    }
-
-    private void PrintStationSchedule(ProtoId<PublicTransitRoutePrototype> route, EntityUid grid, ref ExaminedEvent args)
-    {
-        // Get stop index on requested route
-        if (!TryComp<SectorPublicTransitComponent>(_sectorService.GetServiceEntity(), out var sectorPublicTransit)
-            || !sectorPublicTransit.Routes.TryGetValue(route, out var routeData)
-            || !routeData.StopIndicesByGrid.TryGetValue(grid, out var destInfo))
-        {
-            args.PushMarkup(Loc.GetString("bus-schedule-no-buses-on-route"));
-            return;
-        }
-
-        Entity<TransitShuttleComponent>? nextBusMaybe = null;
-        var stopDistance = int.MaxValue;
-        var numStops = routeData.StopIndicesByGrid.Count;
-        // Get the buses associated with this route, find the closest one before this stop.
-        var busQuery = EntityQueryEnumerator<TransitShuttleComponent>();
-        while (busQuery.MoveNext(out var busUid, out var busComp))
-        {
-            if (busComp.RouteId != route)
-                continue;
-
-            // Compare the grid the bus is at (or going to) with our grid's info.
-            if (!routeData.StopIndicesByGrid.TryGetValue(busComp.CurrentGrid, out var busInfo))
-                continue;
-
-            // Find distance (ensure positive modulo)
-            var distance = (destInfo.stopIndex - busInfo.stopIndex + numStops) % numStops;
-            if (distance < stopDistance)
-            {
-                stopDistance = distance;
-                nextBusMaybe = (busUid, busComp);
-            }
-        }
-
-        if (nextBusMaybe is not { } nextBus)
-        {
-            args.PushMarkup(Loc.GetString("bus-schedule-no-buses-on-route"));
-            return;
-        }
-
-        // Calculate the departure time from this stop and the arrival time at the next stops.
-        var departureTime = nextBus.Comp.NextTransfer + stopDistance * (routeData.Prototype.TravelTime + routeData.Prototype.WaitTime) - _timing.CurTime;
-
-        FormattedMessage message = new();
-        if (departureTime.TotalSeconds >= 1)
-            message.AddMarkupPermissive(Loc.GetString("bus-schedule-next-departure", ("bus", Name(nextBus)), ("time", departureTime.ToString(@"hh\:mm\:ss"))));
-        else
-            message.AddMarkupPermissive(Loc.GetString("bus-schedule-next-departure-now", ("bus", Name(nextBus))));
-        message.PushNewline();
-        message.AddMarkupPermissive(Loc.GetString("bus-schedule-arrival-header"));
-
-        var arrivalTime = departureTime + routeData.Prototype.TravelTime;
-        for (int i = 1; i <= routeData.GridStops.Count - 1; i++) // Don't double count our station.
-        {
-            var stopUid = routeData.GridStops.GetValueAtIndex((destInfo.stopIndex + i) % routeData.GridStops.Count);
-
-            message.PushNewline();
-            if (arrivalTime.TotalSeconds >= 1)
-                message.AddMarkupPermissive(Loc.GetString("bus-schedule-arrival", ("station", Name(stopUid)), ("time", arrivalTime.ToString(@"hh\:mm\:ss"))));
-            else
-                message.AddMarkupPermissive(Loc.GetString("bus-schedule-arrival-now", ("station", Name(stopUid))));
-            arrivalTime += routeData.Prototype.TravelTime + routeData.Prototype.WaitTime;
-        }
-        args.PushMessage(message);
-    }
-
-    private void OnStationsGenerated(StationsGeneratedEvent args)
-    {
-        if (!TryComp<SectorPublicTransitComponent>(_sectorService.GetServiceEntity(), out var sectorPublicTransit))
-            return;
-
-        if (Enabled && !sectorPublicTransit.RoutesCreated)
-            SetupPublicTransit(sectorPublicTransit);
-
-        sectorPublicTransit.StationsGenerated = true;
+        args.Tag = BerthTag;
     }
 
     /// <summary>
     /// Checks to make sure the grid is on the appropriate playfield, i.e., not in mapping space being worked on.
     /// If so, adds the grid to the list of bus stops, but only if its not already there
     /// </summary>
-    private void OnStationStartup(Entity<StationTransitComponent> ent, ref ComponentStartup args)
+    private void OnStationStartup(EntityUid uid, StationTransitComponent component, MapInitEvent args)
     {
-        if (Transform(ent).MapID != _ticker.DefaultMap) //best solution i could find because of componentinit/mapinit race conditions
-            return;
-
-        if (!TryComp<SectorPublicTransitComponent>(_sectorService.GetServiceEntity(), out var sectorPublicTransit))
-            return;
-
-        // Add each present route
-        foreach (var (routeId, routeIndex) in ent.Comp.Routes)
+        if (Transform(uid).MapID == _ticker.DefaultMap) //best solution i could find because of componentinit/mapinit race conditions
         {
-            if (!sectorPublicTransit.Routes.TryGetValue(routeId, out var route))
+            if (!StationList.Contains(uid)) //if the grid isnt already in
             {
-                if (!_proto.TryIndex(routeId, out var routeProto))
-                    continue;
-                route = new PublicTransitRoute(routeProto);
-                sectorPublicTransit.Routes.Add(routeId, route);
+                StationList.Add(uid); //add it to the list
+                RebuildRoute(); // Triad: keep hubs spaced as stops register
             }
-
-            // Already added (running from startup, reasonable)
-            if (route.GridStops.ContainsValue(ent))
-                continue;
-
-            // Handle duplicate values (e.g. three trade stations)
-            int actualRouteIndex = routeIndex;
-            while (!route.GridStops.TryAdd(actualRouteIndex, ent))
-                actualRouteIndex++;
-
-            CalculateGridIndices(route);
         }
-        // TODO: add bus if needed, adjust departure times
     }
 
-    private void CalculateGridIndices(PublicTransitRoute route)
+    /// <summary>
+    /// Reorders the stop list into a spatial loop: start at the home station, then visit stops in an
+    /// order that keeps each hop short instead of criss-crossing the sector.
+    /// </summary>
+    // Triad: raw registration order is whatever happened to MapInit first, which sent the bus zig-
+    // zagging across the map. FTL time is a flat timer so this changes nothing about the schedule; it
+    // makes the line legible, the radar hop go to a neighbour, and the landing marker show up where
+    // you'd expect the bus to head next. Nearest-neighbour builds the tour, one 2-opt pass untangles
+    // the crossings it leaves; stop counts are single digits, so this is microseconds once per round.
+    // POIs are ForceAnchored and never move, so the tour only needs recomputing when the stop list
+    // changes. A mid-round rebuild only nudges Counter's view of the loop by a stop.
+    private void RebuildRoute()
     {
-        // Recalculate grid indices
-        route.StopIndicesByGrid.Clear();
-        var index = 0;
-        foreach (var stop in route.GridStops)
+        if (StationList.Count <= 3)
+            return; // any order of three or fewer stops is already a shortest loop
+
+        // Nearest-neighbour tour anchored on the first registered stop, which is the home station:
+        // stations set up before the POI spawn rule runs, so it is always at the front of the list.
+        var remaining = new List<EntityUid>(StationList);
+        var route = new List<EntityUid> { remaining[0] };
+        remaining.RemoveAt(0);
+
+        while (remaining.Count > 0)
         {
-            route.StopIndicesByGrid[stop.Value] = (stop.Key, index++);
+            var curPos = _transform.GetWorldPosition(route[^1]);
+            var best = 0;
+            var bestDist = float.MaxValue;
+
+            for (var i = 0; i < remaining.Count; i++)
+            {
+                var dist = (_transform.GetWorldPosition(remaining[i]) - curPos).LengthSquared();
+                if (dist < bestDist)
+                {
+                    bestDist = dist;
+                    best = i;
+                }
+            }
+
+            route.Add(remaining[best]);
+            remaining.RemoveAt(best);
         }
+
+        // 2-opt: while any pair of loop edges would be shorter swapped, reverse the segment between
+        // them. Treats the route as closed (last stop wraps to the anchor).
+        var pos = new Vector2[route.Count];
+        for (var i = 0; i < route.Count; i++)
+            pos[i] = _transform.GetWorldPosition(route[i]);
+
+        float Dist(int a, int b) => (pos[a] - pos[b]).Length();
+
+        var improved = true;
+        while (improved)
+        {
+            improved = false;
+
+            for (var i = 0; i < route.Count - 1; i++)
+            {
+                for (var j = i + 1; j < route.Count; j++)
+                {
+                    var after = (j + 1) % route.Count;
+                    if (after == i)
+                        continue; // adjacent through the wrap; reversal is a no-op
+
+                    if (Dist(i, j) + Dist(i + 1, after) >= Dist(i, i + 1) + Dist(j, after))
+                        continue;
+
+                    route.Reverse(i + 1, j - i);
+                    Array.Reverse(pos, i + 1, j - i);
+                    improved = true;
+                }
+            }
+        }
+
+        StationList.Clear();
+        StationList.AddRange(route);
     }
 
     /// <summary>
     /// When a bus stop gets deleted in-game, we need to remove it from the list of bus stops, or else we get FTL problems
     /// </summary>
-    private void OnStationRemove(Entity<StationTransitComponent> ent, ref ComponentRemove args)
+    private void OnStationShutdown(EntityUid uid, StationTransitComponent component, ComponentShutdown args)
     {
-        if (!TryComp<SectorPublicTransitComponent>(_sectorService.GetServiceEntity(), out var sectorPublicTransit))
-            return;
-
-        foreach (var route in sectorPublicTransit.Routes.Values)
-        {
-            var index = route.GridStops.IndexOfValue(ent);
-            if (index != -1)
-                route.GridStops.RemoveAt(index);
-
-            CalculateGridIndices(route);
-        }
-        // TODO: could add logic to rebalance the buses here.
+        if (StationList.Contains(uid))
+            StationList.Remove(uid);
     }
 
-    private void OnShuttleArrival(Entity<TransitShuttleComponent> ent, ref FTLCompletedEvent args)
+    /// <summary>
+    /// Again, this can and likely should be instructed to mappers to do, but just in case it was either forgotten or we are doing admemes,
+    /// we make sure that the bus is (mostly) griefer protected and that it cant be hijacked
+    /// </summary>
+    private void OnShuttleStartup(EntityUid uid, TransitShuttleComponent component, ComponentStartup args)
     {
-        if (!TryComp<SectorPublicTransitComponent>(_sectorService.GetServiceEntity(), out var sectorPublicTransit))
+        EnsureComp<PreventPilotComponent>(uid);
+        // Triad: the bus leaves on its clock, not on anyone's say-so, so nothing docked to it at that
+        // moment can have agreed to come along. It travels alone.
+        EnsureComp<FTLSoloComponent>(uid);
+        var prot = EnsureComp<ProtectedGridComponent>(uid);
+        prot.PreventArtifactTriggers = true;
+        prot.PreventEmpEvents = true;
+        prot.PreventExplosions = true;
+        prot.PreventFloorPlacement = true;
+        prot.PreventFloorRemoval = true;
+        prot.PreventRCDUse = true;
+
+        var stationName = Loc.GetString(component.Name);
+
+        var meta = EnsureComp<MetaDataComponent>(uid);
+        _meta.SetEntityName(uid, stationName, meta);
+
+        _renameWarps.SyncWarpPointsToGrid(uid);
+    }
+
+    /// <summary>
+    /// ensuring that pausing the shuttle for any reason doesnt mess up our timing
+    /// </summary>
+    private void OnShuttleUnpaused(EntityUid uid, TransitShuttleComponent component, ref EntityUnpausedEvent args)
+    {
+        component.NextTransfer += args.PausedTime;
+    }
+
+    private void OnShuttleArrival(EntityUid uid, TransitShuttleComponent comp, ref FTLCompletedEvent args)
+    {
+        // Triad: the dwell clock starts here, on arrival, not back when we left. It used to be
+        // departure + FlyTime + WaitTime, so every second the trip ran over its estimate came out of
+        // the stop instead, and once the overrun exceeded the wait the bus left the moment it docked.
+        // Measuring from arrival means a stop is a stop regardless of what the trip did.
+        var waitTime = _cfgManager.GetCVar(NFCCVars.PublicTransitWaitTime);
+        comp.NextTransfer = _timing.CurTime + TimeSpan.FromSeconds(waitTime);
+        comp.DepartureAnnounced = false;
+
+        if (!TryComp(comp.NextStation, out MetaDataComponent? metadata))
             return;
 
-        var consoleQuery = EntityQueryEnumerator<ShuttleConsoleComponent, TransformComponent>();
+        // Triad: the passenger-facing lines are console speech, which leaves nothing on the server for
+        // anyone asking why the bus stopped running. A route this system drives on its own all round
+        // should be traceable without attaching a debugger.
+        Log.Debug($"Public transit arrived, holding {waitTime}s before departing for {metadata.EntityName}.");
 
-        while (consoleQuery.MoveNext(out var consoleUid, out _, out var xform))
-        {
-            if (xform.GridUid != ent)
-                continue;
-
-            // Find route details.
-            if (!sectorPublicTransit.Routes.TryGetValue(ent.Comp.RouteId, out var route))
-                continue;
-
-            // Note: the next grid is not cached in case stations are added or removed.
-            if (!TryGetNextStop(route, ent.Comp.CurrentGrid, out var nextGrid))
-                continue;
-
-            if (!TryComp(nextGrid, out MetaDataComponent? metadata))
-                continue;
-
-            _chat.TrySendInGameICMessage(consoleUid, Loc.GetString("public-transit-arrival",
-                    ("destination", metadata.EntityName), ("waittime", route.Prototype.WaitTime)),
-                InGameICChatType.Speak, ChatTransmitRange.HideChat, hideLog: true, checkRadioPrefix: false,
-                ignoreActionBlocker: true);
-        }
+        AnnounceToBus(uid, Loc.GetString("public-transit-arrival",
+            ("destination", metadata.EntityName), ("waittime", waitTime)));
     }
 
     /// <summary>
@@ -414,22 +280,18 @@ public sealed class PublicTransitSystem : EntitySystem
     /// Then, it checks to make sure that there even is anything in the list
     /// and if so, we return the next station, and then increment our counter for the next time its ran
     /// </summary>
-    private bool TryGetNextStop(PublicTransitRoute route, EntityUid currentGrid, [NotNullWhen(true)] out EntityUid? nextGrid)
+    private bool TryGetNextStation(out EntityUid? station)
     {
-        nextGrid = null;
-        if (route.GridStops.Count <= 0)
+        station = null;
+
+        if (Counter >= StationList.Count)
+            Counter = 0;
+
+        if (!(StationList.Count > 0))
             return false;
 
-        // A stop that bothered to mark a berth gets used at that berth or not at all. GetDockingConfig
-        // returns the best config it can find, tagged or otherwise, so a station with dozens of ordinary
-        // shuttle airlocks answers "yes, somewhere" even when the bus bay itself does not fit the bus.
-        // Priority sorts first, so a non-priority winner proves no config reaches the marked berth.
-        if (tagged > 0 && !_dockSystem.IsConfigPriority(config, BerthTag))
-        {
-            Log.Info($"Berth check failed for {ToPrettyString(station)}: {tagged} tagged berth(s) present but no config reaches one (best config docks at {string.Join(", ", config.Docks.Select(d => d.StationDockUid))}).");
-            return false;
-        }
-
+        station = StationList[Counter];
+        Counter++;
         return true;
     }
 
@@ -447,51 +309,226 @@ public sealed class PublicTransitSystem : EntitySystem
     {
         base.Update(frameTime);
 
-        if (!TryComp<SectorPublicTransitComponent>(_sectorService.GetServiceEntity(), out var sectorPublicTransit))
-            return;
-
-        var curTime = _timing.CurTime;
-        // Update periodically, no need to have the buses on time to the millisecond.
-        if (sectorPublicTransit.NextUpdate > curTime)
-            return;
-        sectorPublicTransit.NextUpdate = curTime + sectorPublicTransit.UpdatePeriod;
-
         var query = EntityQueryEnumerator<TransitShuttleComponent, ShuttleComponent>();
+        var curTime = _timing.CurTime;
+
+        var waitTime = _cfgManager.GetCVar(NFCCVars.PublicTransitWaitTime);
 
         while (query.MoveNext(out var uid, out var comp, out var shuttle))
         {
+            // Triad: never stack a departure on top of a trip that is still running. This used to be
+            // impossible to hit because the bus never actually left, so nothing noticed.
+            if (HasComp<FTLComponent>(uid))
+                continue;
+
             if (comp.NextTransfer > curTime)
-                continue;
-
-            if (!sectorPublicTransit.Routes.TryGetValue(comp.RouteId, out var route))
-                continue;
-
-            // Regardless of whether we have a station to go to, don't rerun the same conditions frequently.
-            comp.NextTransfer = curTime + route.Prototype.TravelTime + route.Prototype.WaitTime;
-
-            if (!TryGetNextStop(route, comp.CurrentGrid, out var nextGrid))
-                continue; // NOTE: this bus is dead, should we despawn it?
-
-            // FTL to next station if it exists.  Do this before the print.
-            var hyperspaceTime = MathF.Max(0.0f, (float)route.Prototype.TravelTime.TotalSeconds - _shuttles.DefaultStartupTime);
-            _shuttles.FTLToDock(uid, shuttle, nextGrid.Value, startupTime: _shuttles.DefaultStartupTime, hyperspaceTime: hyperspaceTime, priorityTag: comp.DockTag); // TODO: Unhard code the priorityTag as it should be added from the system.
-            comp.CurrentGrid = nextGrid.Value;
-
-            if (!TryComp(nextGrid, out MetaDataComponent? metadata))
-                continue;
-
-            var consoleQuery = EntityQueryEnumerator<ShuttleConsoleComponent, TransformComponent>();
-
-            while (consoleQuery.MoveNext(out var consoleUid, out _, out var xform))
             {
-                if (xform.GridUid != uid)
-                    continue;
+                // Triad: give passengers a boarding call before the doors go. One per stop.
+                if (!comp.DepartureAnnounced
+                    && comp.NextTransfer - curTime <= DepartureWarning
+                    && TryComp(comp.NextStation, out MetaDataComponent? upcoming))
+                {
+                    comp.DepartureAnnounced = true;
+                    AnnounceToBus(uid, Loc.GetString("public-transit-departure-warning",
+                        ("destination", upcoming.EntityName), ("time", (int) DepartureWarning.TotalSeconds)),
+                        chime: true);
+                }
 
-                _chat.TrySendInGameICMessage(consoleUid, Loc.GetString("public-transit-departure",
-                        ("destination", metadata.EntityName), ("flytime", route.Prototype.TravelTime)),
-                    InGameICChatType.Speak, ChatTransmitRange.HideChat, hideLog: true, checkRadioPrefix: false,
-                    ignoreActionBlocker: true);
+                continue;
             }
+
+            comp.DepartureAnnounced = false;
+
+            // Triad: the cached destination can be deleted while it waits its turn, and Valid only
+            // says the uid was once well formed, not that the stop is still there. Re-roll instead of
+            // jumping at nothing, and if the whole route is gone just wait rather than burning a trip.
+            if (!TryComp(comp.NextStation, out MetaDataComponent? destination))
+            {
+                if (!TryGetNextStation(out var replacement) || replacement is not { } newStop || !TryComp(newStop, out destination))
+                {
+                    comp.NextTransfer = curTime + TimeSpan.FromSeconds(waitTime);
+                    continue;
+                }
+
+                comp.NextStation = newStop;
+            }
+
+            // Triad: check there is somewhere to berth before announcing a trip we might not take.
+            // Stations do not despawn, but Edison in particular gets wrecked often enough that its docks
+            // can be dark or gone while the stop itself still exists, so skip it and say why rather than
+            // flying there to find out.
+            // Triad: undock before asking, not after. CanDock rejects a port that is already docked, so
+            // a config query run while the bus is still berthed is answered with half its airlocks
+            // missing. Undocking first costs nothing if we then skip: the bus is parked and under no
+            // thrust, it just spends the interval unwelded.
+            _dockSystem.UndockDocks(uid);
+
+            if (!BerthIsServiceable(uid, comp.NextStation))
+            {
+                var skipped = destination.EntityName;
+
+                if (TryGetNextStation(out var afterSkip) && afterSkip is { Valid: true } replacement)
+                    comp.NextStation = replacement;
+
+                var nextName = TryComp(comp.NextStation, out MetaDataComponent? nextMeta) ? nextMeta.EntityName : skipped;
+
+                // Passengers hear this over the console; nobody waiting on a platform does, so leave a
+                // line on the server console too. A skip that repeats every stop is a mapping fault.
+                Log.Info($"Public transit skipping {skipped}: no serviceable berth. Continuing to {nextName}.");
+
+                AnnounceToBus(uid, Loc.GetString("public-transit-skipped",
+                    ("destination", skipped), ("next", nextName)),
+                    chime: true);
+
+                // Retry on the normal cadence instead of hammering the dock check every tick.
+                comp.NextTransfer = curTime + TimeSpan.FromSeconds(waitTime);
+                continue;
+            }
+
+            // Triad: the note that used to sit here said FTLToDock called TryFTLDock, which bypassed the
+            // FTL delay and broke OnShuttleArrival, and worked around it by announcing the arrival
+            // string on departure. That bypass is fixed at the source now: FTLToDock reads its docking
+            // config without teleporting the shuttle, so the trip actually takes FlyTime and the
+            // departure line can say so honestly.
+            AnnounceToBus(uid, Loc.GetString("public-transit-departure",
+                ("destination", destination.EntityName), ("flytime", (int) FlyTime)));
+
+            Log.Debug($"Public transit departing for {destination.EntityName}, {FlyTime}s in transit.");
+
+            _shuttles.FTLToDock(uid, shuttle, comp.NextStation, hyperspaceTime: FlyTime, priorityTag: BerthTag);
+
+            if (TryGetNextStation(out var nextStation) && nextStation is { Valid: true } next)
+                comp.NextStation = next;
+
+            // Triad: the signs advertise where the bus is going, so they update once it is under way.
+            UpdateScheduleSigns(comp.NextStation);
+
+            comp.NextTransfer = curTime + TimeSpan.FromSeconds(FlyTime + waitTime);
+        }
+    }
+
+    /// <summary>
+    /// Whether the given stop is in a fit state to be served right now.
+    /// </summary>
+    // Triad: this asks about the stop, not about the trip. It used to run GetDockingConfig between the
+    // bus and the station, which sounds equivalent and is not: CanDock rejects any port that is already
+    // docked, and this gate runs while the bus is still berthed at the previous stop. The bus docks with
+    // both ports on one side at once, so half its airlocks were excluded from a check that then decided
+    // the destination was dead. Skipped stops announce over the console only, so from a platform it just
+    // looked like the bus never came. Asking the station directly is both the correct question and
+    // immune to wherever the bus happens to be parked.
+    //
+    // A berth counts as live if it still exists, is anchored, and either draws no power or has it.
+    // Plenty of dock ports are not powered devices, so a missing receiver is not a fault. Occupancy is
+    // deliberately not disqualifying: another ship sitting in the bay is normal, and arrival falls back
+    // to any other berth on the station.
+    private bool BerthIsServiceable(EntityUid busUid, EntityUid station)
+    {
+        // A stop we cannot physically berth at is the dangerous case, not merely a wasted trip:
+        // UpdateFTLArriving answers a null docking config with TryFTLProximity, which is the one
+        // placement path in the FTL sequence that no docking validation stands behind, and which drops
+        // the grid at an arbitrary angle. Refusing the trip here is what keeps the bus out of it.
+        var config = _dockSystem.GetDockingConfig(busUid, station, BerthTag);
+
+        if (config is null)
+        {
+            Log.Info($"Berth check failed for {ToPrettyString(station)}: no docking config forms anywhere on the station.");
+            return false;
+        }
+
+        var tagged = 0;
+        var taggedLive = 0;
+        var anyLive = 0;
+
+        foreach (var (dockUid, dock) in _dockSystem.GetDocks(station))
+        {
+            if ((dock.DockType & DockType.Airlock) == DockType.None)
+                continue;
+
+            var live = Transform(dockUid).Anchored
+                       && (!TryComp<ApcPowerReceiverComponent>(dockUid, out var power) || power.Powered);
+
+            if (live)
+                anyLive++;
+
+            if (TryComp<PriorityDockComponent>(dockUid, out var priority) && priority.Tag == BerthTag)
+            {
+                tagged++;
+                if (live)
+                    taggedLive++;
+            }
+        }
+
+        // Judge a mapped stop on its designated berths and everywhere else on whatever it has.
+        if (tagged > 0 ? taggedLive <= 0 : anyLive <= 0)
+        {
+            Log.Info($"Berth check failed for {ToPrettyString(station)}: no live berth (tagged={tagged}, taggedLive={taggedLive}, anyLive={anyLive}).");
+            return false;
+        }
+
+        // A stop that bothered to mark a berth gets used at that berth or not at all. GetDockingConfig
+        // returns the best config it can find, tagged or otherwise, so a station with dozens of ordinary
+        // shuttle airlocks answers "yes, somewhere" even when the bus bay itself does not fit the bus.
+        // Priority sorts first, so a non-priority winner proves no config reaches the marked berth.
+        if (tagged > 0 && !_dockSystem.IsConfigPriority(config, BerthTag))
+        {
+            Log.Info($"Berth check failed for {ToPrettyString(station)}: {tagged} tagged berth(s) present but no config reaches one (best config docks at {string.Join(", ", config.Docks.Select(d => d.StationDockUid))}).");
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Repaints every bus schedule sign in the sector to the colour of the given destination.
+    /// </summary>
+    // Triad: there is one bus, so every sign shows the same next stop. The colour comes off the
+    // destination's IFF component, which is what gives each POI its identity on the console already.
+    private void UpdateScheduleSigns(EntityUid destination)
+    {
+        var color = TryComp<IFFComponent>(destination, out var iff) && iff.Color != default
+            ? iff.Color
+            : (Color?) null;
+
+        var signs = EntityQueryEnumerator<BusScheduleComponent, AppearanceComponent>();
+
+        while (signs.MoveNext(out var signUid, out var sign, out var appearance))
+        {
+            _appearance.SetData(signUid, PublicTransitVisuals.Livery, color ?? sign.IdleColor, appearance);
+        }
+    }
+
+    /// <summary>
+    /// Speaks a line over every shuttle console aboard the given bus, optionally with a chime.
+    /// </summary>
+    // Triad: both callers walked every shuttle console in the sector and filtered by grid, once per
+    // bus per announcement. Same walk, but in one place and only when there is something to say.
+    private void AnnounceToBus(EntityUid busUid, string message, bool chime = false)
+    {
+        var consoleQuery = EntityQueryEnumerator<ShuttleConsoleComponent>();
+        var chimed = false;
+
+        while (consoleQuery.MoveNext(out var consoleUid, out _))
+        {
+            if (Transform(consoleUid).GridUid != busUid)
+                continue;
+
+            // Triad: the station announcement chime, but PlayPvs off the console rather than the
+            // PlayGlobal that ChatSystem uses, so it is heard aboard the bus instead of sector-wide.
+            // Once per call: a bus with two consoles should not double up the sound on itself.
+            if (chime && !chimed)
+            {
+                chimed = true;
+                _audio.PlayPvs(ChatSystem.DefaultAnnouncementSound, consoleUid,
+                    AudioParams.Default.WithVolume(-2f));
+            }
+
+            // Triad: HideChat keeps these out of the chat window. They still speak over the console, so
+            // the bubble is there for anyone stood on the shuttle, but a bus running a loop all round
+            // would otherwise push a line into everyone's chat at every stop. Ambient, not conversation.
+            _chat.TrySendInGameICMessage(consoleUid, message,
+                InGameICChatType.Speak, ChatTransmitRange.HideChat, hideLog: true, checkRadioPrefix: false,
+                ignoreActionBlocker: true);
         }
     }
 
@@ -506,7 +543,11 @@ public sealed class PublicTransitSystem : EntitySystem
     {
         Enabled = obj;
 
-        if (!Enabled)
+        if (Enabled)
+        {
+            SetupPublicTransit();
+        }
+        else
         {
             var shuttleQuery = AllEntityQuery<TransitShuttleComponent>();
 
@@ -514,16 +555,15 @@ public sealed class PublicTransitSystem : EntitySystem
             {
                 QueueDel(uid);
             }
+        }
+    }
 
-            if (TryComp<SectorPublicTransitComponent>(_sectorService.GetServiceEntity(), out var publicTransit))
-                publicTransit.RoutesCreated = false;
-        }
-        else if (TryComp<SectorPublicTransitComponent>(_sectorService.GetServiceEntity(), out var publicTransit)
-                && !publicTransit.RoutesCreated
-                && publicTransit.StationsGenerated)
-        {
-            SetupPublicTransit(publicTransit);
-        }
+    /// <summary>
+    /// Simple cache reflection
+    /// </summary>
+    private void SetFly(float obj)
+    {
+        FlyTime = obj;
     }
 
     /// <summary>
@@ -531,149 +571,68 @@ public sealed class PublicTransitSystem : EntitySystem
     /// This is called multiple times, from a few different sources, to ensure that if the system is activated dynamically
     /// it will still function as intended
     /// </summary>
-    /// <remarks>
-    /// Bus scheduling may be clumped if disabled and reenabled with enough stops to require additional buses.
-    /// </remarks>
-    private void SetupPublicTransit(SectorPublicTransitComponent comp)
+    private void SetupPublicTransit()
     {
-        Dictionary<ProtoId<PublicTransitRoutePrototype>, List<EntityUid>> busesByRoute = new();
-        // Count the existing buses.
+        // If a public bus alraedy exists, we simply return. No need to set up the system again.
         var query = EntityQueryEnumerator<TransitShuttleComponent>();
-        while (query.MoveNext(out var ent, out var transit))
+        while (query.MoveNext(out var euid, out _))
         {
-            if (!busesByRoute.ContainsKey(transit.RouteId))
-                busesByRoute[transit.RouteId] = new();
-            busesByRoute[transit.RouteId].Add(ent);
+            if (!Deleted(euid))
+                return;
         }
 
-        // Set up bus depot
-        // NOTE: this only works with one depot at the moment.
-        foreach (var route in comp.Routes.Values)
-        {
-            route.GridStops.Remove(0);
-        }
-        var busDepotEnumerator = EntityQueryEnumerator<StationBusDepotComponent>();
-        while (busDepotEnumerator.MoveNext(out var depotStation, out _))
-        {
-            if (!TryComp<StationDataComponent>(depotStation, out var stationData))
-                continue;
+        // Triad: which stops exist varies per round, since POIs roll for their spawn. Without this the
+        // only way to know whether somewhere is actually on the line is to stand there and wait.
+        Log.Info($"Public transit route ({StationList.Count} stops): " +
+                 string.Join(" -> ", StationList.Select(x => ToPrettyString(x))));
 
-            // Assuming the largest grid is the depot.
-            var depotGrid = _station.GetLargestGrid(stationData);
-            if (depotGrid == null)
-                continue;
-
-            var transit = EnsureComp<StationTransitComponent>(depotGrid.Value);
-            transit.Routes.Clear();
-            foreach (var route in comp.Routes.Values)
-            {
-                if (route.GridStops.Count <= 0)
-                    continue;
-
-                route.GridStops.Add(0, depotGrid.Value);
-                transit.Routes[route.Prototype.ID] = 0;
-                // Route changed, recalculate grid indices
-                CalculateGridIndices(route);
-            }
-        }
-
-        var shuttleOffset = 500.0f;
+        // Spawn the bus onto a dummy map
         var dummyMapUid = _map.CreateMap(out var dummyMap);
-        var initialHyperspaceTime = _hyperspaceTimePerRoute;
-
-        // For each route: find out the number of buses we need on it, then add more buses until we get to that count.
-        // Leave the excess buses for now.
-        foreach (var route in comp.Routes.Values)
+        var busMap = new ResPath(_cfgManager.GetCVar(NFCCVars.PublicTransitBusMap));
+        if (_loader.TryLoadGrid(dummyMap, busMap, out var shuttleEnt))
         {
-            var numBuses = 0;
-            if (busesByRoute.TryGetValue(route.Prototype.ID, out var routeBuses))
-                numBuses = routeBuses.Count;
+            var shuttle = shuttleEnt.Value;
+            var shuttleComp = Comp<ShuttleComponent>(shuttle);
+            // Here we are making sure that the shuttle has the TransitShuttle comp onto it, in case of dynamically changing the bus grid
+            var transitComp = EnsureComp<TransitShuttleComponent>(shuttle);
 
-            var neededBuses = 1;
-            if (route.Prototype.StationsPerBus > 0)
-                neededBuses += route.GridStops.Count / route.Prototype.StationsPerBus;
-
-            if (numBuses >= neededBuses)
-                continue;
-
-            var routeHopTime = route.Prototype.WaitTime + route.Prototype.TravelTime;
-
-            while (numBuses < neededBuses)
+            //We run our bus station function to try to get a valid station to FTL to. If for some reason, there are no bus stops, we will instead just delete the shuttle
+            if (TryGetNextStation(out var station) && station is { Valid: true } destination)
             {
-                var busProto = _random.Pick(route.Prototype.BusVessels);
-                if (!_proto.TryIndex(busProto, out var busVessel))
-                    continue;
+                //we set up a default in case the second time we call it fails for some reason
+                transitComp.NextStation = destination;
 
-                // Spawn the bus onto a dummy map
-                if (!_loader.TryLoadGrid(dummyMap, busVessel.ShuttlePath, out var shuttleMaybe, offset: new Vector2(shuttleOffset, 1f))
-                    || shuttleMaybe is not { } shuttleEnt
-                    || !TryComp<MapGridComponent>(shuttleEnt, out var mapGrid)
-                    || !TryComp<ShuttleComponent>(shuttleEnt, out var shuttleComp))
+                // Ensure the shuttle is undocked before initiating FTL travel
+                _dockSystem.UndockDocks(shuttle);
+                // Triad: the Update loop asks for the DockTransit berth and this path did not, so the
+                // bus's opening trip of the round always berthed wherever sorted first regardless of
+                // how the stop was mapped. Same tag both places.
+                _shuttles.FTLToDock(shuttle, shuttleComp, destination, hyperspaceTime: 5f, priorityTag: BerthTag);
+
+                // Triad: FTLToDock returns silently if the destination map has no FTLDestination or is
+                // disabled. Left unchecked, the bus stays on the dummy map and the TimedDespawn below
+                // deletes it along with the map: no bus all round and not one log line saying why.
+                if (!HasComp<FTLComponent>(shuttle))
                 {
-                    break;
+                    Log.Error($"Public transit bus could not FTL to {ToPrettyString(destination)}; is the map missing FTLDestination? Deleting the bus.");
+                    QueueDel(shuttle);
+                    return;
                 }
 
-                shuttleOffset += mapGrid.LocalAABB.Width + ShuttleSpawnBuffer;
+                transitComp.NextTransfer = _timing.CurTime + TimeSpan.FromSeconds(_cfgManager.GetCVar(NFCCVars.PublicTransitWaitTime));
 
-                // Here we are making sure that the shuttle has the TransitShuttle comp onto it, in case of dynamically changing the bus grid.
-                var transitComp = EnsureComp<TransitShuttleComponent>(shuttleEnt.Owner);
-                transitComp.RouteId = route.Prototype.ID;
-                transitComp.DockTag = route.Prototype.DockTag;
-                var busSuffix = (char)('A' + numBuses);
-                transitComp.ScreenText = Loc.GetString("public-transit-shuttle-screen-text", ("number", route.Prototype.RouteNumber), ("suffix", busSuffix));
-
-                EnsureComp<PreventPilotComponent>(shuttleEnt.Owner);
-                EnsureComp<DeletionCensusExemptComponent>(shuttleEnt.Owner);
-
-                var shuttleName = Loc.GetString("public-transit-shuttle-name", ("number", route.Prototype.RouteNumber), ("suffix", busSuffix));
-
-                // Set both the bus grid and station name, adjust warp points
-                _meta.SetEntityName(shuttleEnt.Owner, shuttleName);
-                if (_proto.TryIndex<GameMapPrototype>(busVessel.ID, out var stationProto))
-                {
-                    var shuttleStation = _station.InitializeNewStation(stationProto.Stations[busVessel.ID], [shuttleEnt], shuttleName);
-                }
-                _renameWarps.SyncWarpPointsToGrid(shuttleEnt);
-
-                // Space each bus out in the schedule (in the next station if fractional time remaining, with that time added to the delay before leaving)
-                var relativePosition = (float)(numBuses * route.GridStops.Count) / neededBuses;
-                var relativeIndex = MathF.Ceiling(relativePosition);
-                var extraTime = (relativeIndex - relativePosition) * routeHopTime;
-
-                // We set up a default in case the second time we call it fails for some reason
-                var nextGrid = route.GridStops.GetValueAtIndex((int)relativeIndex);
-                _shuttles.FTLToDock(shuttleEnt, shuttleComp, nextGrid, hyperspaceTime: (float)initialHyperspaceTime.TotalSeconds, priorityTag: transitComp.DockTag);
-                transitComp.CurrentGrid = nextGrid;
-                transitComp.NextTransfer = _timing.CurTime + route.Prototype.WaitTime + extraTime + initialHyperspaceTime;
-
-                // Set up the screen text on the bus
-                var netComp = EnsureComp<DeviceNetworkComponent>(shuttleEnt);
-                _deviceNetwork.SetTransmitFrequency(shuttleEnt, TransitShuttleScreenFrequency, netComp);
-                var payload = new NetworkPayload
-                {
-                    [ScreenMasks.Text] = transitComp.ScreenText,
-                    [ScreenMasks.LocalGrid] = shuttleEnt.Owner,
-                };
-                _deviceNetwork.QueuePacket(shuttleEnt, null, payload, TransitShuttleScreenFrequency, device: netComp);
-
-                numBuses++;
+                //since the initial cached value of the next station is actually the one we are 'starting' from, we need to run the
+                //bus stop list code one more time so that our first trip isnt just Frontier - Frontier
+                if (TryGetNextStation(out var firstStop) && firstStop is { Valid: true } firstDestination)
+                    transitComp.NextStation = firstDestination;
             }
-
-            // Space out routes so they don't all FTL at once.
-            initialHyperspaceTime += _hyperspaceTimePerRoute;
+            else
+                QueueDel(shuttle);
         }
 
         // the FTL sequence takes a few seconds to warm up and send the grid, so we give the temp dummy map
         // some buffer time before calling a self-delete
         var timer = AddComp<TimedDespawnComponent>(dummyMapUid);
-        timer.Lifetime = (float)initialHyperspaceTime.TotalSeconds + 10f;
-        comp.RoutesCreated = true;
-
-        // Set up livery for route-based visuals
-        var visualsEnumerator = EntityQueryEnumerator<PublicTransitVisualsComponent>();
-        while (visualsEnumerator.MoveNext(out var visualUid, out var visualComp))
-        {
-            TrySetGridVisuals((visualUid, visualComp));
-        }
+        timer.Lifetime = 15f;
     }
 }

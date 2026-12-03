@@ -1,10 +1,10 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Numerics;
-using Content.Server._NF.Shuttles.Components; // Frontier: FTL knockdown immunity
 using Content.Server.Shuttles.Components;
 using Content.Server.Shuttles.Events;
 using Content.Server.Station.Events;
+using Content.Shared.Atmos.Components; // Mono
 using Content.Shared.Body.Components;
 using Content.Shared.CCVar;
 using Content.Shared.Database;
@@ -30,6 +30,10 @@ using Robust.Shared.Physics.Components;
 using Robust.Shared.Player;
 using Robust.Shared.Utility;
 using FTLMapComponent = Content.Shared.Shuttles.Components.FTLMapComponent;
+using Content.Server.Salvage.Expeditions;
+using Content.Shared._Mono.Ships;
+using Content.Shared._Crescent.SpaceBiomes;
+using Robust.Shared.Prototypes;
 
 namespace Content.Server.Shuttles.Systems;
 
@@ -49,10 +53,14 @@ public sealed partial class ShuttleSystem
         Params = AudioParams.Default.WithVolume(-5f),
     };
 
+    private const float MassConstant = 50f; // Arbitrary, at this value massMultiplier = 0.65
+    private const float MassMultiplierMin = 0.5f;
+    private const float MassMultiplierMax = 5f;
+
     public float DefaultStartupTime;
     public float DefaultTravelTime;
     public float DefaultArrivalTime;
-    private float FTLCooldown;
+    //private float FTLCooldown;
     public float FTLMassLimit;
     private TimeSpan _hyperspaceKnockdownTime = TimeSpan.FromSeconds(5);
 
@@ -64,7 +72,7 @@ public sealed partial class ShuttleSystem
     /// <summary>
     /// Space between grids within hyperspace.
     /// </summary>
-    private const float Buffer = 500f; // Frontier: 5 < 500
+    private const float Buffer = 100f;
 
     /// <summary>
     /// How many times we try to proximity warp close to something before falling back to map-wideAABB.
@@ -90,20 +98,23 @@ public sealed partial class ShuttleSystem
     private EntityQuery<BodyComponent> _bodyQuery;
     private EntityQuery<FTLSmashImmuneComponent> _immuneQuery;
     private EntityQuery<StatusEffectsComponent> _statusQuery;
+    private EntityQuery<MovedByPressureComponent> _movedByPressureQuery; // Mono
 
     private void InitializeFTL()
     {
         SubscribeLocalEvent<StationPostInitEvent>(OnStationPostInit);
         SubscribeLocalEvent<FTLComponent, ComponentShutdown>(OnFtlShutdown);
+        SubscribeLocalEvent<FtlVisualizerComponent, EntityTerminatingEvent>(OnVisualizerTermination); // Triad
 
         _bodyQuery = GetEntityQuery<BodyComponent>();
         _immuneQuery = GetEntityQuery<FTLSmashImmuneComponent>();
         _statusQuery = GetEntityQuery<StatusEffectsComponent>();
+        _movedByPressureQuery = GetEntityQuery<MovedByPressureComponent>(); // Mono
 
         _cfg.OnValueChanged(CCVars.FTLStartupTime, time => DefaultStartupTime = time, true);
         _cfg.OnValueChanged(CCVars.FTLTravelTime, time => DefaultTravelTime = time, true);
         _cfg.OnValueChanged(CCVars.FTLArrivalTime, time => DefaultArrivalTime = time, true);
-        _cfg.OnValueChanged(CCVars.FTLCooldown, time => FTLCooldown = time, true);
+        //_cfg.OnValueChanged(CCVars.FTLCooldown, time => FTLCooldown = time, true); Monolith FTL Drive sets cooldown
         _cfg.OnValueChanged(CCVars.FTLMassLimit, time => FTLMassLimit = time, true);
         _cfg.OnValueChanged(CCVars.HyperspaceKnockdownTime, time => _hyperspaceKnockdownTime = TimeSpan.FromSeconds(time), true);
     }
@@ -112,6 +123,26 @@ public sealed partial class ShuttleSystem
     {
         QueueDel(ent.Comp.VisualizerEntity);
         ent.Comp.VisualizerEntity = null;
+    }
+
+    /// <summary>
+    /// Clears a shuttle's visualizer reference when the visualizer dies on its own.
+    /// </summary>
+    // Triad: only the shuttle side of this pair was handled. The visualizer is spawned attached to
+    // TargetCoordinates, so when that target grid is removed mid-flight the visualizer is deleted as
+    // its child and none of the three QueueDel/null sites run. FTLComponent then kept a dead uid in
+    // VisualizerEntity, which is an AutoNetworkedField, so every PVS serialization of the shuttle
+    // called GetNetEntity on it and logged a resolve error with a full stack capture, on the game
+    // state hot path, for the rest of the FTL.
+    private void OnVisualizerTermination(Entity<FtlVisualizerComponent> ent, ref EntityTerminatingEvent args)
+    {
+        // Grid is the shuttle this visualizer was spawned for. Guard the uid match so a stale
+        // visualizer cannot clear the reference to whatever replaced it.
+        if (!TryComp<FTLComponent>(ent.Comp.Grid, out var ftl) || ftl.VisualizerEntity != ent.Owner)
+            return;
+
+        ftl.VisualizerEntity = null;
+        Dirty(ent.Comp.Grid, ftl);
     }
 
     private void OnStationPostInit(ref StationPostInitEvent ev)
@@ -252,9 +283,18 @@ public sealed partial class ShuttleSystem
             }
         }
 
-        if (HasComp<PreventPilotComponent>(shuttleUid) || HasComp<PreventFTLComponent>(shuttleUid))
+        if (HasComp<PreventPilotComponent>(shuttleUid))
         {
             reason = Loc.GetString("shuttle-console-prevent");
+            return false;
+        }
+
+        // Check if the shuttle is in an expedition
+        if (TryComp<TransformComponent>(shuttleUid, out var xform) &&
+            xform.MapUid != null &&
+            HasComp<SalvageExpeditionComponent>(xform.MapUid))
+        {
+            reason = Loc.GetString("shuttle-console-in-expedition");
             return false;
         }
 
@@ -283,6 +323,38 @@ public sealed partial class ShuttleSystem
         float? hyperspaceTime = null,
         string? priorityTag = null)
     {
+        // Check if destination is an expedition map
+        bool isExpedition = IsTargetExpedition(coordinates);
+
+        // If going to an expedition, undock all other shuttles before FTL
+        if (isExpedition)
+        {
+            // Get all docked shuttles, ignoring FTLLock status for expeditions
+            var dockedShuttles = new HashSet<EntityUid>();
+            GetAllDockedShuttlesIgnoringFTLLock(shuttleUid, dockedShuttles);
+
+            Log.Info($"FTL to expedition detected. Shuttle {ToPrettyString(shuttleUid)} has {dockedShuttles.Count} docked shuttles (including self)");
+
+            // Undock all other shuttles
+            foreach (var dockedUid in dockedShuttles)
+            {
+                if (dockedUid == shuttleUid)
+                    continue;
+
+                Log.Info($"Undocking {ToPrettyString(dockedUid)} from {ToPrettyString(shuttleUid)} before expedition FTL");
+
+                // Find docks connecting this shuttle to others
+                var dockedShuttleDocks = _dockSystem.GetDocks(dockedUid);
+                foreach (var dockPort in dockedShuttleDocks)
+                {
+                    if (!TryComp<DockingComponent>(dockPort, out var dockComp) || !dockComp.Docked || dockComp.DockedWith == null)
+                        continue;
+
+                    _dockSystem.Undock((dockPort, dockComp));
+                }
+            }
+        }
+
         if (!TrySetupFTL(shuttleUid, component, out var hyperspace))
             return;
 
@@ -318,24 +390,66 @@ public sealed partial class ShuttleSystem
         float? hyperspaceTime = null,
         string? priorityTag = null)
     {
-        if (!TrySetupFTL(shuttleUid, component, out var hyperspace))
+        // TODO: Validation
+        if (!TryComp<FTLDestinationComponent>(Maps.GetMapOrInvalid(_transform.GetMapId(target)), out var dest))
+        {
+            return;
+        }
+
+        if (!dest.Enabled)
             return;
 
-        startupTime ??= DefaultStartupTime;
-        hyperspaceTime ??= DefaultTravelTime;
+        // Check if destination is in an expedition map
+        var targetCoords = new EntityCoordinates(target, Vector2.Zero);
+        bool isExpedition = IsTargetExpedition(targetCoords);
 
-        var config = _dockSystem.GetDockingConfig(shuttleUid, target, priorityTag);
-        hyperspace.StartupTime = startupTime.Value;
-        hyperspace.TravelTime = hyperspaceTime.Value;
-        hyperspace.StateTime = StartEndTime.FromStartDuration(
-            _gameTiming.CurTime,
-            TimeSpan.FromSeconds(hyperspace.StartupTime));
-        hyperspace.PriorityTag = priorityTag;
+        // If going to an expedition, undock all other shuttles before FTL
+        if (isExpedition)
+        {
+            // Get all docked shuttles, ignoring FTLLock status for expeditions
+            var dockedShuttles = new HashSet<EntityUid>();
+            GetAllDockedShuttlesIgnoringFTLLock(shuttleUid, dockedShuttles);
 
-        _console.RefreshShuttleConsoles(shuttleUid);
+            Log.Info($"FTL dock to expedition detected. Shuttle {ToPrettyString(shuttleUid)} has {dockedShuttles.Count} docked shuttles (including self)");
 
-        // Valid dock for now time so just use that as the target.
-        if (config != null)
+            // Undock all other shuttles - for expeditions, ALL docked shuttles must be undocked
+            foreach (var dockedUid in dockedShuttles)
+            {
+                if (dockedUid == shuttleUid)
+                    continue;
+
+                Log.Info($"Undocking {ToPrettyString(dockedUid)} from {ToPrettyString(shuttleUid)} before expedition FTL");
+
+                // Find docks connecting this shuttle to others
+                var dockedShuttleDocks = _dockSystem.GetDocks(dockedUid);
+                foreach (var dockPort in dockedShuttleDocks)
+                {
+                    if (!TryComp<DockingComponent>(dockPort, out var dockComp) || !dockComp.Docked || dockComp.DockedWith == null)
+                        continue;
+
+                    _dockSystem.Undock((dockPort, dockComp));
+                }
+            }
+        }
+
+        var hyperspace = EnsureComp<FTLComponent>(shuttleUid);
+        if (!SetupFTL((shuttleUid, hyperspace), component, startupTime, hyperspaceTime, priorityTag)) // Triad: bail instead of stomping a trip in progress
+            return;
+
+        if (TryComp<DockingComponent>(target, out var dock) && dock.Docked && dock.DockedWith != null)
+        {
+            hyperspace.TargetCoordinates = new EntityCoordinates(dock.DockedWith.Value, Vector2.Zero);
+            hyperspace.TargetAngle = _transform.GetWorldRotation(dock.DockedWith.Value) + Math.PI;
+        }
+        // Triad: this used to call TryFTLDock purely to read config.Coordinates, but that method is not
+        // a query. Its own summary says it "bypasses FTL travel time": it runs GetDockingConfig and
+        // then FTLDock, which SetCoordinates the shuttle straight onto the target, and on failure falls
+        // back to TryFTLProximity, which also moves it. So every FTLToDock teleported the shuttle to
+        // its destination during setup and only then ran the travel sequence that moved it again.
+        // That is the instant-arrival-then-FTL behaviour, and it is why arrival timing never lined up.
+        // GetDockingConfig on its own answers the same question without touching the shuttle; the real
+        // docking still happens in UpdateFTLArriving where it belongs.
+        else if (_dockSystem.GetDockingConfig(shuttleUid, target, priorityTag) is { } config)
         {
             hyperspace.TargetCoordinates = config.Coordinates;
             hyperspace.TargetAngle = config.Angle;
@@ -353,6 +467,148 @@ public sealed partial class ShuttleSystem
         }
     }
 
+    /// <summary>
+    /// Sets up the FTL component with startup and travel times and priority tag.
+    /// Returns false if the shuttle is already in flight and was left alone.
+    /// </summary>
+    private bool SetupFTL(Entity<FTLComponent> hyperspace, ShuttleComponent shuttle, float? startupTime, float? hyperspaceTime, string? priorityTag)
+    {
+        // Triad: callers reach this through EnsureComp, so a shuttle mid-trip would get its travel
+        // restarted from the top. Mirror the TrySetupFTL guard and leave the existing trip running.
+        if (hyperspace.Comp.State is FTLState.Starting or FTLState.Travelling or FTLState.Arriving)
+        {
+            Log.Warning($"Tried queuing {ToPrettyString(hyperspace.Owner)} which is already in FTL state {hyperspace.Comp.State}?");
+            return false;
+        }
+
+        startupTime ??= DefaultStartupTime;
+        hyperspaceTime ??= DefaultTravelTime;
+
+        hyperspace.Comp.StartupTime = startupTime.Value;
+        hyperspace.Comp.TravelTime = hyperspaceTime.Value;
+        hyperspace.Comp.StateTime = StartEndTime.FromStartDuration(
+            _gameTiming.CurTime,
+            TimeSpan.FromSeconds(hyperspace.Comp.StartupTime));
+        hyperspace.Comp.PriorityTag = priorityTag;
+
+        // Triad: this path never set State, so a freshly ensured component sat at Available,
+        // UpdateHyperspace took its default arm, logged an invalid state and stripped the component.
+        // The shuttle never actually travelled and the caller re-queued it on its own timer. The rest
+        // of this block is the startup work TrySetupFTL does that this path was also missing.
+        hyperspace.Comp.State = FTLState.Starting;
+
+        _thruster.DisableLinearThrusters(shuttle);
+        _thruster.EnableLinearThrustDirection(shuttle, DirectionFlag.North);
+        _thruster.SetAngularThrust(shuttle, false);
+
+        var audio = _audio.PlayPvs(_startupSound, hyperspace.Owner);
+        _audio.SetGridAudio(audio);
+        hyperspace.Comp.StartupStream = audio?.Entity;
+
+        // Make sure the map is setup before we leave to avoid pop-in (e.g. parallax).
+        EnsureFTLMap();
+
+        _console.RefreshShuttleConsoles(hyperspace.Owner);
+        return true;
+    }
+
+    /// <summary>
+    /// Recursively gets all docked shuttles to the target shuttle.
+    /// </summary>
+    public void GetAllDockedShuttles(EntityUid shuttleUid, HashSet<EntityUid> dockedShuttles)
+    {
+        if (!dockedShuttles.Add(shuttleUid))
+            return;  // Already processed this shuttle
+
+        // Triad: a solo grid is the whole travel group, so stop before walking its docks at all.
+        if (HasComp<FTLSoloComponent>(shuttleUid))
+            return;
+
+        var docks = _dockSystem.GetDocks(shuttleUid);
+        foreach (var dock in docks)
+        {
+            if (!TryComp<DockingComponent>(dock, out var dockComp) || dockComp.Docked == false)
+                continue;
+            if (dockComp.DockedWith == null)
+                continue;
+            var dockedGridUid = _transform.GetParentUid(dockComp.DockedWith.Value);
+            if (dockedGridUid == EntityUid.Invalid || !HasComp<ShuttleComponent>(dockedGridUid))
+                continue;
+
+            // If the docked shuttle has no FTLLockComponent or has it but it's disabled, skip adding it
+            // to the FTL travel group, but still check its connections for potential conflicts
+            // Triad: this used to EnsureComp, which made the "has no FTLLockComponent" half of the
+            // comment above unreachable: it created the component on whatever was docked and then read
+            // its own default of Enabled = true as permission to drag that grid along. Only ships get a
+            // lock for real, from the shipyard and the console toggle, so POIs and stations were being
+            // hauled across the sector by anything that undocked and jumped. Ask, do not fabricate.
+            if (!TryComp<FTLLockComponent>(dockedGridUid, out var ftlLock) || !ftlLock.Enabled)
+            {
+                // Still check this shuttle's connections without adding it to dockedShuttles
+                var nestedDocks = _dockSystem.GetDocks(dockedGridUid);
+                foreach (var nestedDock in nestedDocks)
+                {
+                    if (!TryComp<DockingComponent>(nestedDock, out var nestedDockComp) ||
+                        nestedDockComp.Docked == false ||
+                        nestedDockComp.DockedWith == null)
+                        continue;
+
+                    var nestedDockedGridUid = _transform.GetParentUid(nestedDockComp.DockedWith.Value);
+                    // Skip the original grid and any invalid grids
+                    if (nestedDockedGridUid == EntityUid.Invalid ||
+                        nestedDockedGridUid == shuttleUid ||
+                        !HasComp<ShuttleComponent>(nestedDockedGridUid))
+                        continue;
+
+                    // Check if this grid should be added to the FTL travel group
+                    // Triad: same fabricated-consent bug as above, see the comment there.
+                    if (TryComp<FTLLockComponent>(nestedDockedGridUid, out var nestedFtlLock) && nestedFtlLock.Enabled)
+                    {
+                        GetAllDockedShuttles(nestedDockedGridUid, dockedShuttles);
+                    }
+                }
+                continue;
+            }
+
+            // If we haven't processed this grid yet, recursively get its docked shuttles
+            if (!dockedShuttles.Contains(dockedGridUid))
+            {
+                GetAllDockedShuttles(dockedGridUid, dockedShuttles);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Recursively gets all docked shuttles to the target shuttle, ignoring FTLLock status.
+    /// Used for expeditions where ALL docked shuttles must be undocked regardless of FTLLock.
+    /// </summary>
+    public void GetAllDockedShuttlesIgnoringFTLLock(EntityUid shuttleUid, HashSet<EntityUid> dockedShuttles)
+    {
+        if (!dockedShuttles.Add(shuttleUid))
+            return;  // Already processed this shuttle
+
+        var docks = _dockSystem.GetDocks(shuttleUid);
+        foreach (var dock in docks)
+        {
+            if (!TryComp<DockingComponent>(dock, out var dockComp) || dockComp.Docked == false)
+                continue;
+            if (dockComp.DockedWith == null)
+                continue;
+            var dockedGridUid = _transform.GetParentUid(dockComp.DockedWith.Value);
+            if (dockedGridUid == EntityUid.Invalid || !HasComp<ShuttleComponent>(dockedGridUid))
+                continue;
+
+            // For expeditions, we ignore FTLLock status and get ALL docked shuttles
+            if (!dockedShuttles.Contains(dockedGridUid))
+            {
+                GetAllDockedShuttlesIgnoringFTLLock(dockedGridUid, dockedShuttles);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Sets up FTL for a shuttle after a console command.
+    /// </summary>
     private bool TrySetupFTL(EntityUid uid, ShuttleComponent shuttle, [NotNullWhen(true)] out FTLComponent? component)
     {
         component = null;
@@ -363,10 +619,82 @@ public sealed partial class ShuttleSystem
             return false;
         }
 
+        // Get all docked shuttles to determine which ones are traveling together
+        var dockedShuttles = new HashSet<EntityUid>();
+        GetAllDockedShuttles(uid, dockedShuttles);
+
+        // Force undock emergency and arrivals shuttles
+        if (HasComp<EmergencyShuttleComponent>(uid) || HasComp<ArrivalsShuttleComponent>(uid))
+        {
+            _dockSystem.UndockDocks(uid);
+        }
+        // For other shuttles, check if docked shuttles can FTL and only undock those that cannot
+        else
+        {
+            // Check if all docked shuttles can FTL
+            bool canAllFTL = true;
+            foreach (var dockedUid in dockedShuttles)
+            {
+                if (dockedUid == uid)
+                    continue;
+                if (!CanFTL(dockedUid, out var reason))
+                {
+                    Log.Warning($"Cannot FTL due to docked shuttle {ToPrettyString(dockedUid)}: {reason}");
+                    canAllFTL = false;
+                    break;
+                }
+            }
+
+            if (!canAllFTL)
+                return false;
+
+            // Instead of undocking all docks, we need to find docks that connect to non-shuttle entities
+            // or entities not in our FTL group and undock only those
+            var docks = _dockSystem.GetDocks(uid);
+            foreach (var dock in docks)
+            {
+                if (!TryComp<DockingComponent>(dock, out var dockComp) || !dockComp.Docked || dockComp.DockedWith == null)
+                    continue;
+
+                var connectedEntityUid = _transform.GetParentUid(dockComp.DockedWith.Value);
+
+                // If the connected entity is not in our FTL group or is not a shuttle, undock it
+                if (connectedEntityUid == EntityUid.Invalid ||
+                    !HasComp<ShuttleComponent>(connectedEntityUid) ||
+                    !dockedShuttles.Contains(connectedEntityUid))
+                {
+                    _dockSystem.Undock((dock, dockComp));
+                }
+            }
+
+            // Also check docks on other shuttles to handle the case where a shuttle with disabled FTLLock is in our dockedShuttles
+            // but has docks to entities outside our FTL group
+            foreach (var dockedShuttleUid in dockedShuttles)
+            {
+                if (dockedShuttleUid == uid)
+                    continue;
+
+                var dockedShuttleDocks = _dockSystem.GetDocks(dockedShuttleUid);
+                foreach (var dock in dockedShuttleDocks)
+                {
+                    if (!TryComp<DockingComponent>(dock, out var dockComp) || !dockComp.Docked || dockComp.DockedWith == null)
+                        continue;
+
+                    var connectedEntityUid = _transform.GetParentUid(dockComp.DockedWith.Value);
+
+                    // If the connected entity is not in our FTL group, undock it
+                    if (connectedEntityUid == EntityUid.Invalid ||
+                        !dockedShuttles.Contains(connectedEntityUid))
+                    {
+                        _dockSystem.Undock((dock, dockComp));
+                    }
+                }
+            }
+        }
+
         _thruster.DisableLinearThrusters(shuttle);
         _thruster.EnableLinearThrustDirection(shuttle, DirectionFlag.North);
         _thruster.SetAngularThrust(shuttle, false);
-        _dockSystem.UndockDocks(uid);
 
         component = AddComp<FTLComponent>(uid);
         component.State = FTLState.Starting;
@@ -374,100 +702,39 @@ public sealed partial class ShuttleSystem
         _audio.SetGridAudio(audio);
         component.StartupStream = audio?.Entity;
 
+        // TODO: Play previs here for docking arrival.
         // Make sure the map is setup before we leave to avoid pop-in (e.g. parallax).
         EnsureFTLMap();
         return true;
     }
 
     /// <summary>
-    /// Transitions shuttle to FTL map.
+    /// Checks if the target coordinates are in an expedition map.
     /// </summary>
-    private void UpdateFTLStarting(Entity<FTLComponent, ShuttleComponent> entity)
+    private bool IsTargetExpedition(EntityCoordinates coordinates)
     {
-        var uid = entity.Owner;
-        var comp = entity.Comp1;
-        var xform = _xformQuery.GetComponent(entity);
-        DoTheDinosaur(xform);
+        if (!Exists(coordinates.EntityId))
+            return false;
 
-        comp.State = FTLState.Travelling;
-        var fromMapUid = xform.MapUid;
-        var fromMatrix = _transform.GetWorldMatrix(xform);
-        var fromRotation = _transform.GetWorldRotation(xform);
+        var mapId = _transform.GetMapId(coordinates);
+        var mapUid = _mapSystem.GetMap(mapId);
 
-        var grid = Comp<MapGridComponent>(uid);
-        var width = grid.LocalAABB.Width;
-        var ftlMap = EnsureFTLMap();
-        var body = _physicsQuery.GetComponent(entity);
-        var shuttleCenter = grid.LocalAABB.Center;
-
-        // Leave audio at the old spot
-        // Just so we don't clip
-        if (fromMapUid != null && TryComp(comp.StartupStream, out AudioComponent? startupAudio))
-        {
-            var clippedAudio = _audio.PlayStatic(_startupSound, Filter.Broadcast(),
-                new EntityCoordinates(fromMapUid.Value, _mapSystem.GetGridPosition(entity.Owner)), true, startupAudio.Params);
-
-            _audio.SetPlaybackPosition(clippedAudio, entity.Comp1.StartupTime);
-            if (clippedAudio != null)
-                clippedAudio.Value.Component.Flags |= AudioFlags.NoOcclusion;
-        }
-
-        // Offset the start by buffer range just to avoid overlap.
-        var ftlStart = new EntityCoordinates(ftlMap, new Vector2(_index + width / 2f, 0f) - shuttleCenter);
-
-        // Store the matrix for the grid prior to movement. This means any entities we need to leave behind we can make sure their positions are updated.
-        // Setting the entity to map directly may run grid traversal (at least at time of writing this).
-        var oldMapUid = xform.MapUid;
-        var oldGridMatrix = _transform.GetWorldMatrix(xform);
-        _transform.SetCoordinates(entity.Owner, ftlStart);
-        LeaveNoFTLBehind((entity.Owner, xform), oldGridMatrix, oldMapUid);
-
-        // Reset rotation so they always face the same direction.
-        xform.LocalRotation = Angle.Zero;
-        _index += width + Buffer;
-        comp.StateTime = StartEndTime.FromCurTime(_gameTiming, comp.TravelTime - DefaultArrivalTime);
-
-        // Frontier: rollover coordinates
-        if (_index > MaxCoord)
-            _index -= CoordRollover;
-        // End Frontier
-
-        Enable(uid, component: body);
-        _physics.SetLinearVelocity(uid, new Vector2(0f, 20f), body: body);
-        _physics.SetAngularVelocity(uid, 0f, body: body);
-
-        _dockSystem.SetDockBolts(uid, true);
-        _console.RefreshShuttleConsoles(uid);
-
-        var ev = new FTLStartedEvent(uid, comp.TargetCoordinates, fromMapUid, fromMatrix, fromRotation);
-        RaiseLocalEvent(uid, ref ev, true);
-
-        // Audio
-        var wowdio = _audio.PlayPvs(comp.TravelSound, uid);
-        comp.TravelStream = wowdio?.Entity;
-        _audio.SetGridAudio(wowdio);
+        return HasComp<SalvageExpeditionComponent>(mapUid);
     }
 
     /// <summary>
-    /// Shuttle arriving.
+    /// Shuttle travelling.
     /// </summary>
     private void UpdateFTLTravelling(Entity<FTLComponent, ShuttleComponent> entity)
     {
-        var shuttle = entity.Comp2;
+        var uid = entity.Owner;
         var comp = entity.Comp1;
+        // If this is a linked shuttle, let the main shuttle handle the FTL
+        if (comp.LinkedShuttle.HasValue)
+            return;
+        var shuttle = entity.Comp2;
         comp.StateTime = StartEndTime.FromCurTime(_gameTiming, DefaultArrivalTime);
         comp.State = FTLState.Arriving;
-
-        if (entity.Comp1.VisualizerProto != null)
-        {
-            comp.VisualizerEntity = SpawnAttachedTo(entity.Comp1.VisualizerProto, entity.Comp1.TargetCoordinates);
-            DebugTools.Assert(Transform(comp.VisualizerEntity.Value).ParentUid == entity.Comp1.TargetCoordinates.EntityId);
-            var visuals = Comp<FtlVisualizerComponent>(comp.VisualizerEntity.Value);
-            visuals.Grid = entity.Owner;
-            Dirty(comp.VisualizerEntity.Value, visuals);
-            _transform.SetLocalRotation(comp.VisualizerEntity.Value, entity.Comp1.TargetAngle);
-            _pvs.AddGlobalOverride(comp.VisualizerEntity.Value);
-        }
 
         _thruster.DisableLinearThrusters(shuttle);
         _thruster.EnableLinearThrustDirection(shuttle, DirectionFlag.South);
@@ -475,48 +742,102 @@ public sealed partial class ShuttleSystem
         _console.RefreshShuttleConsoles(entity.Owner);
     }
 
+    // Mono Begin
+    private void MassAdjustFTLCooldown(PhysicsComponent shuttlePhysics, FTLDriveComponent drive, out float massAdjustedCooldown)
+    {
+        if (drive.MassAffectedDrive == false)
+        {
+            massAdjustedCooldown = drive.Cooldown;
+            return;
+        }
+        var adjustedMass = shuttlePhysics.Mass * drive.DriveMassMultiplier;
+        var massMultiplier = float.Log(float.Sqrt(adjustedMass / MassConstant + float.E));
+        massMultiplier = float.Clamp(massMultiplier, MassMultiplierMin, MassMultiplierMax);
+        massAdjustedCooldown = drive.Cooldown * massMultiplier;
+    }
+    // Mono End
+
     /// <summary>
     ///  Shuttle arrived.
     /// </summary>
     private void UpdateFTLArriving(Entity<FTLComponent, ShuttleComponent> entity)
     {
+        var globalFtlCooldown = 10f;
         var uid = entity.Owner;
+        var comp = entity.Comp1;
+        // If this is a linked shuttle, let the main shuttle handle the arrival
+        if (comp.LinkedShuttle.HasValue)
+            return;
         var xform = _xformQuery.GetComponent(uid);
         var body = _physicsQuery.GetComponent(uid);
-        var comp = entity.Comp1;
         DoTheDinosaur(xform);
         _dockSystem.SetDockBolts(entity, false);
 
+        if (TryGetFTLDrive(entity, out _, out var globalDrive))
+        {
+            MassAdjustFTLCooldown(body, globalDrive, out var massAdjustedCooldown);
+            globalFtlCooldown = massAdjustedCooldown;
+        }
+
+
+        // Get all docked shuttles
+        var dockedShuttles = new HashSet<EntityUid>();
+        GetAllDockedShuttles(uid, dockedShuttles);
+        // Store relative positions before moving main shuttle
+        // evil and intimidating copypaste, TODO: uncopypaste
+        var relativeTransforms = new Dictionary<EntityUid, (Vector2 Position, Angle Rotation)>();
+        foreach (var dockedUid in dockedShuttles)
+        {
+            if (dockedUid == uid) continue;
+
+            var dockedXform = _xformQuery.GetComponent(dockedUid);
+            var mainPos = _transform.GetWorldPosition(uid);
+            var dockedPos = _transform.GetWorldPosition(dockedUid);
+            var mainRot = _transform.GetWorldRotation(uid);
+            var dockedRot = _transform.GetWorldRotation(dockedUid);
+
+            // Store position and rotation relative to main shuttle
+            // We need to rotate the relative position by the inverse of the main shuttle's rotation
+            var relativePos = dockedPos - mainPos;
+            relativePos = (-mainRot).RotateVec(relativePos);
+            var relativeRot = dockedRot - mainRot;
+            relativeTransforms[dockedUid] = (relativePos, relativeRot);
+        }
+
+        // Handle physics for main shuttle
         _physics.SetLinearVelocity(uid, Vector2.Zero, body: body);
         _physics.SetAngularVelocity(uid, 0f, body: body);
 
-        var target = entity.Comp1.TargetCoordinates;
-
+        var target = comp.TargetCoordinates;
         MapId mapId;
 
-        QueueDel(entity.Comp1.VisualizerEntity);
-        entity.Comp1.VisualizerEntity = null;
+        QueueDel(comp.VisualizerEntity);
+        comp.VisualizerEntity = null;
 
-        if (!Exists(entity.Comp1.TargetCoordinates.EntityId))
+        if (!Exists(comp.TargetCoordinates.EntityId))
         {
             // Uhh good luck
             // Pick earliest map?
             var maps = EntityQuery<MapComponent>().Select(o => o.MapId).ToList();
             var map = maps.Min(o => o.GetHashCode());
-
             mapId = new MapId(map);
             TryFTLProximity(uid, _mapSystem.GetMap(mapId));
         }
         // Docking FTL
-        else if (HasComp<MapGridComponent>(target.EntityId) &&
-                 !HasComp<MapComponent>(target.EntityId))
+        else if (HasComp<MapGridComponent>(target.EntityId) && !HasComp<MapComponent>(target.EntityId))
         {
-            var config = _dockSystem.GetDockingConfigAt(uid, target.EntityId, target, entity.Comp1.TargetAngle);
+            // Triad: carry the priority tag through to arrival too, otherwise a bus that picked its
+            // designated berth on departure still lands in an arbitrary airlock when it gets there.
+            var config = _dockSystem.GetDockingConfigAt(uid, target.EntityId, target, comp.TargetAngle, priorityTag: comp.PriorityTag);
             var mapCoordinates = _transform.ToMapCoordinates(target);
 
             // Couldn't dock somehow so just fallback to regular position FTL.
             if (config == null)
             {
+                // Triad: this is the one placement path with no overlap validation behind it, so it
+                // must never fire silently. If a shuttle ends up crooked inside a hull, this line is
+                // the receipt.
+                Log.Warning($"FTL arrival: no docking config for {ToPrettyString(uid)} at {ToPrettyString(target.EntityId)} (tag: {comp.PriorityTag ?? "none"}); falling back to unvalidated proximity placement.");
                 TryFTLProximity(uid, target.EntityId);
             }
             else
@@ -534,8 +855,104 @@ public sealed partial class ShuttleSystem
         {
             // TODO: This should now use tryftlproximity
             mapId = _transform.GetMapId(target);
-            _transform.SetCoordinates(uid, xform, target, rotation: entity.Comp1.TargetAngle);
+            _transform.SetCoordinates(uid, xform, target, rotation: comp.TargetAngle.Reduced());
         }
+
+        var handledShuttles = new HashSet<EntityUid>();
+        // Now move all docked shuttles to maintain their relative positions
+        var mainNewPos = _transform.GetWorldPosition(uid);
+        var mainNewRot = _transform.GetWorldRotation(uid);
+        foreach (var dockedUid in dockedShuttles)
+        {
+            if (dockedUid == uid) continue;
+            var ftlCooldown = 10f;
+            var dockedXform = _xformQuery.GetComponent(dockedUid);
+            var dockedOldMapUid = dockedXform.MapUid;
+            var dockedOldGridMatrix = _transform.GetWorldMatrix(dockedXform);
+            var (relativePos, relativeRot) = relativeTransforms[dockedUid];
+            var mainPos = _transform.GetWorldPosition(uid);
+            var mainRot = _transform.GetWorldRotation(uid);
+            // Apply the same relative transform in FTL space
+            // We need to rotate the relative position by the main shuttle's new rotation
+            var rotatedRelativePos = mainRot.RotateVec(relativePos);
+            var newPos = mainPos + rotatedRelativePos;
+            var newRot = mainRot + relativeRot;
+            // Ensure we move to the same map as the main shuttle
+            _transform.SetParent(dockedUid, dockedXform, xform.MapUid!.Value);
+            _transform.SetWorldRotationNoLerp(dockedUid, newRot);
+            _transform.SetWorldPosition(dockedUid, newPos);
+            LeaveNoFTLBehind((dockedUid, dockedXform), dockedOldGridMatrix, dockedOldMapUid);
+
+            if (TryComp<PhysicsComponent>(dockedUid, out var dockedBody))
+            {
+                _physics.SetLinearVelocity(dockedUid, Vector2.Zero, body: dockedBody);
+                _physics.SetAngularVelocity(dockedUid, 0f, body: dockedBody);
+                var dockedShuttle = Comp<ShuttleComponent>(dockedUid);
+                if (TryGetFTLDrive(dockedUid, out _, out var drive))
+                {
+                    MassAdjustFTLCooldown(dockedBody, drive, out var massAdjustedCooldown);
+                    ftlCooldown = massAdjustedCooldown;
+                }
+                if (HasComp<MapGridComponent>(xform.MapUid))
+                    Disable(dockedUid, component: dockedBody);
+                else
+                    Enable(dockedUid, component: dockedBody, shuttle: dockedShuttle);
+            }
+            _dockSystem.RedockDocks(dockedUid);
+
+            // Put linked shuttles in cooldown state instead of immediately removing the component
+            if (ftlCooldown > 0f && TryComp<FTLComponent>(dockedUid, out var dockedFtl))
+            {
+                dockedFtl.State = FTLState.Cooldown;
+                dockedFtl.StateTime = StartEndTime.FromCurTime(_gameTiming, ftlCooldown);
+            }
+            else
+            {
+                RemComp<FTLComponent>(dockedUid);
+            }
+
+            // Refresh consoles for this docked shuttle as well
+            _console.RefreshShuttleConsoles(dockedUid);
+        }
+
+        // Only remove visualizer after everything is in position
+        QueueDel(comp.VisualizerEntity);
+        comp.VisualizerEntity = null;
+        _thruster.DisableLinearThrusters(entity.Comp2);
+
+        comp.TravelStream = _audio.Stop(comp.TravelStream);
+        var audio = _audio.PlayPvs(_arrivalSound, uid);
+        _audio.SetGridAudio(audio);
+
+        // Re-enable map if it was paused.
+        // Triad: one tolerant lookup for the whole arrival. The destination can be deleted between
+        // ticks, and SetPaused(MapId) and GetMap(MapId) both throw on a missing map, which only
+        // EXCEPTION_TOLERANCE hid in Release builds.
+        var mapUid = Maps.GetMapOrInvalid(mapId);
+        if (TryComp<FTLDestinationComponent>(mapUid, out var dest))
+        {
+            dest.Enabled = true;
+        }
+
+        if (mapUid.IsValid())
+            Maps.SetPaused(mapUid, false);
+
+        Smimsh(uid, xform: xform);
+
+        // Add cooldown before removing the FTL component
+        if (globalFtlCooldown > 0f)
+        {
+            comp.State = FTLState.Cooldown;
+            comp.StateTime = StartEndTime.FromCurTime(_gameTiming, globalFtlCooldown);
+        }
+        else
+        {
+            RemComp(uid, comp);
+        }
+
+        var ftlEvent = new FTLCompletedEvent(uid, mapUid);
+        RaiseLocalEvent(uid, ref ftlEvent, true);
+        _console.RefreshShuttleConsoles(uid);
 
         if (_physicsQuery.TryGetComponent(uid, out body))
         {
@@ -554,27 +971,7 @@ public sealed partial class ShuttleSystem
             }
         }
 
-        _thruster.DisableLinearThrusters(entity.Comp2);
-
-        comp.TravelStream = _audio.Stop(comp.TravelStream);
-        var audio = _audio.PlayPvs(_arrivalSound, uid);
-        _audio.SetGridAudio(audio);
-
-        if (TryComp<FTLDestinationComponent>(uid, out var dest))
-        {
-            dest.Enabled = true;
-        }
-
-        comp.State = FTLState.Cooldown;
-        comp.StateTime = StartEndTime.FromCurTime(_gameTiming, FTLCooldown);
-        _console.RefreshShuttleConsoles(uid);
-        _mapSystem.SetPaused(mapId, false);
-        Smimsh(uid, xform: xform);
-
-        var ftlEvent = new FTLCompletedEvent(uid, _mapSystem.GetMap(mapId));
-        RaiseLocalEvent(uid, ref ftlEvent, true);
-
-        // Coyote: when the shuttle arrives, go through all the mobs on the grid
+        // COYOTE: when the shuttle arrives, go through all the mobs on the grid
         // and attempt to set off their deathrattle implants
         var shuttleGridId = xform.GridUid;
         var implantedQuery = EntityQueryEnumerator<ImplantedComponent, MobStateComponent, TransformComponent>();
@@ -587,6 +984,9 @@ public sealed partial class ShuttleSystem
             if (mobXform.GridUid != shuttleGridId)
                 continue;
 
+            if (mobState.CurrentState == Content.Shared.Mobs.MobState.Alive)
+                continue;
+
             var deathrattleEvent = new ReTriggerRattleImplantEvent(mobUid, mobState.CurrentState);
             RaiseLocalEvent(mobUid, deathrattleEvent);
         }
@@ -594,20 +994,44 @@ public sealed partial class ShuttleSystem
 
     private void UpdateFTLCooldown(Entity<FTLComponent, ShuttleComponent> entity)
     {
+        var uid = entity.Owner;
         RemCompDeferred<FTLComponent>(entity);
-        _console.RefreshShuttleConsoles(entity);
+
+        // Find any docked shuttles that might still be in cooldown from the same FTL trip
+        // and force them to also end cooldown at the same time
+        var linkedQuery = EntityQueryEnumerator<FTLComponent>();
+        while (linkedQuery.MoveNext(out var linkedUid, out var linkedComp))
+        {
+            if (linkedComp.LinkedShuttle == uid && linkedComp.State == FTLState.Cooldown)
+            {
+                RemCompDeferred<FTLComponent>(linkedUid);
+                _console.RefreshShuttleConsoles(linkedUid);
+            }
+        }
+
+        _console.RefreshShuttleConsoles(uid);
     }
 
     private void UpdateHyperspace()
     {
         var curTime = _gameTiming.CurTime;
-        var query = EntityQueryEnumerator<FTLComponent, ShuttleComponent>();
 
+        // Create a list to store entities that need to be processed to avoid collection modification issues
+        var entitiesToProcess = new List<(EntityUid Uid, FTLComponent Comp, ShuttleComponent Shuttle)>();
+
+        // First, gather all entities to process
+        var query = EntityQueryEnumerator<FTLComponent, ShuttleComponent>();
         while (query.MoveNext(out var uid, out var comp, out var shuttle))
         {
-            if (curTime < comp.StateTime.End)
-                continue;
+            if (curTime >= comp.StateTime.End)
+            {
+                entitiesToProcess.Add((uid, comp, shuttle));
+            }
+        }
 
+        // Then process them separately to avoid modifying the collection during enumeration
+        foreach (var (uid, comp, shuttle) in entitiesToProcess)
+        {
             var entity = (uid, comp, shuttle);
 
             switch (comp.State)
@@ -657,8 +1081,8 @@ public sealed partial class ShuttleSystem
         {
             foreach (var child in toKnock)
             {
-                if (!HasComp<FTLKnockdownImmuneComponent>(child)) // Frontier: FTL knockdown immunity
-                    _stuns.TryUpdateParalyzeDuration(child, _hyperspaceKnockdownTime);
+                // goob edit - stunmeta
+                _stuns.TryKnockdown(child, _hyperspaceKnockdownTime, true, _statusQuery.Get(child));
 
                 // If the guy we knocked down is on a spaced tile, throw them too
                 if (grid != null)
@@ -698,7 +1122,11 @@ public sealed partial class ShuttleSystem
         var childEnumerator = xform.ChildEnumerator;
         while (childEnumerator.MoveNext(out var child))
         {
-            if (!_buckleQuery.TryGetComponent(child, out var buckle) || buckle.Buckled)
+            // Mono
+            if (!_statusQuery.TryGetComponent(child, out var status)
+                || _movedByPressureQuery.TryComp(child, out var moved) && !moved.Enabled
+                || _buckleQuery.TryGetComponent(child, out var buckle) && buckle.Buckled
+            )
                 continue;
 
             toKnock.Add(child);
@@ -738,10 +1166,9 @@ public sealed partial class ShuttleSystem
         ShuttleComponent component,
         EntityUid targetUid,
         string? priorityTag = null,
-        DockType dockType = DockType.Airlock, // Frontier
-        int? maxShuttleDocks = null) // Coyote
+        DockType dockType = DockType.Airlock) // Frontier
     {
-        return TryFTLDock(shuttleUid, component, targetUid, out _, priorityTag, dockType, maxShuttleDocks); // Frontier: add dockType // Coyote: add maxShuttleDocks
+        return TryFTLDock(shuttleUid, component, targetUid, out _, priorityTag, dockType); // Frontier: add dockType
     }
 
     /// <summary>
@@ -754,8 +1181,7 @@ public sealed partial class ShuttleSystem
         EntityUid targetUid,
         [NotNullWhen(true)] out DockingConfig? config,
         string? priorityTag = null,
-        DockType dockType = DockType.Airlock, // Frontier
-        int? maxShuttleDocks = null) // Coyote
+        DockType dockType = DockType.Airlock) // Frontier
     {
         config = null;
 
@@ -767,7 +1193,7 @@ public sealed partial class ShuttleSystem
             return false;
         }
 
-        config = _dockSystem.GetDockingConfig(shuttleUid, targetUid, priorityTag, dockType, maxShuttleDocks); // Frontier: add dockType // Coyote: add maxShuttleDocks
+        config = _dockSystem.GetDockingConfig(shuttleUid, targetUid, priorityTag, dockType); // Frontier: add dockType
 
         if (config != null)
         {
@@ -784,7 +1210,8 @@ public sealed partial class ShuttleSystem
     /// </summary>
     public void FTLDock(Entity<TransformComponent> shuttle, DockingConfig config)
     {
-        // Set position
+        // Place shuttle near the target using the config's suggested coordinates and rotation.
+        // Then snap-translate the shuttle so the first dock pair aligns exactly, avoiding spatial offsets.
         var mapCoordinates = _transform.ToMapCoordinates(config.Coordinates);
         var mapUid = _mapSystem.GetMap(mapCoordinates.MapId);
         var targetWorldAngle = _transform.GetWorldRotation(config.Coordinates.EntityId);
@@ -795,8 +1222,8 @@ public sealed partial class ShuttleSystem
         if (config.Docks.Count > 0)
         {
             var (_, _, _, _, dockAXform, dockBXform) = config.Docks[0];
-            // Compute each dock port’s world position using a half-tile forward offset along its local forward.
-            // This mirrors DockingSystem.Dock’s anchor calculation: LocalPosition + LocalRotation.ToWorldVec() / 2f
+            // Compute each dock portâ€™s world position using a half-tile forward offset along its local forward.
+            // This mirrors DockingSystem.Dockâ€™s anchor calculation: LocalPosition + LocalRotation.ToWorldVec() / 2f
             var aWorldPos = _transform.GetWorldPosition(dockAXform) + dockAXform.WorldRotation.ToWorldVec() / 2f;
             var bWorldPos = _transform.GetWorldPosition(dockBXform) + dockBXform.WorldRotation.ToWorldVec() / 2f;
 
@@ -919,7 +1346,7 @@ public sealed partial class ShuttleSystem
         while (iteration < FTLProximityIterations)
         {
             grids.Clear();
-            _mapManager.FindGridsIntersecting(targetXform.MapID, targetAABB, ref grids);
+            _mapSystem.FindGridsIntersecting(targetXform.MapID, targetAABB, ref grids);
             if (grids.Count == 0)
                 break;
 
@@ -943,8 +1370,7 @@ public sealed partial class ShuttleSystem
                 else
                 {
                     var margin = _random.NextFloat(-maxMargin, maxMargin);
-                    targetAABB.Left += margin;
-                    targetAABB.Right += margin;
+                    targetAABB = targetAABB.Translated(new Vector2(margin, 0f)); // Triad: edge-wise setters transiently invert the box when margin exceeds its size, which asserts under box validation
                 }
 
                 if (positiveY == true)
@@ -962,8 +1388,7 @@ public sealed partial class ShuttleSystem
                 else
                 {
                     var margin = _random.NextFloat(-maxMargin, maxMargin);
-                    targetAABB.Bottom += margin;
-                    targetAABB.Top += margin;
+                    targetAABB = targetAABB.Translated(new Vector2(0f, margin)); // Triad: same transient inversion as the X branch above
                 }
             }
             iteration++;
@@ -1140,5 +1565,160 @@ public sealed partial class ShuttleSystem
 
         var ev = new ShuttleFlattenEvent(xform.MapUid.Value, aabbs);
         RaiseLocalEvent(ref ev);
+    }
+
+    /// <summary>
+    /// Transitions shuttle to FTL map.
+    /// </summary>
+    private void UpdateFTLStarting(Entity<FTLComponent, ShuttleComponent> entity)
+    {
+        var uid = entity.Owner;
+        var comp = entity.Comp1;
+        // If this is a linked shuttle, let the main shuttle handle the FTL
+        if (comp.LinkedShuttle.HasValue)
+            return;
+        var xform = _xformQuery.GetComponent(entity);
+        DoTheDinosaur(xform);
+
+        comp.State = FTLState.Travelling;
+        var fromMapUid = xform.MapUid;
+        var fromMatrix = _transform.GetWorldMatrix(xform);
+        var fromRotation = _transform.GetWorldRotation(xform);
+
+        var grid = Comp<MapGridComponent>(uid);
+        var width = grid.LocalAABB.Width;
+        var ftlMap = EnsureFTLMap();
+        var body = _physicsQuery.GetComponent(entity);
+        var shuttleCenter = grid.LocalAABB.Center;
+
+        // Get all docked shuttles
+        var dockedShuttles = new HashSet<EntityUid>();
+        GetAllDockedShuttles(uid, dockedShuttles);
+        // For docked shuttles, we want to move them as a single unit
+        // So we'll store their relative transforms to the main shuttle before moving
+        var relativeTransforms = new Dictionary<EntityUid, (Vector2 Position, Angle Rotation)>();
+        foreach (var dockedUid in dockedShuttles)
+        {
+            if (dockedUid == uid) continue;
+
+            var dockedXform = _xformQuery.GetComponent(dockedUid);
+            var mainPos = _transform.GetWorldPosition(uid);
+            var dockedPos = _transform.GetWorldPosition(dockedUid);
+            var mainRot = _transform.GetWorldRotation(uid);
+            var dockedRot = _transform.GetWorldRotation(dockedUid);
+
+            // Store position and rotation relative to main shuttle
+            // We need to rotate the relative position by the inverse of the main shuttle's rotation
+            var relativePos = dockedPos - mainPos;
+            relativePos = (-mainRot).RotateVec(relativePos);
+            var relativeRot = dockedRot - mainRot;
+            relativeTransforms[dockedUid] = (relativePos, relativeRot);
+        }
+
+        // Leave audio at the old spot
+        // Just so we don't clip
+        if (fromMapUid != null && TryComp(comp.StartupStream, out AudioComponent? startupAudio))
+        {
+            var clippedAudio = _audio.PlayStatic(_startupSound, Filter.Broadcast(),
+                new EntityCoordinates(fromMapUid.Value, _mapSystem.GetGridPosition(entity.Owner)), true, startupAudio.Params);
+
+            _audio.SetPlaybackPosition(clippedAudio, entity.Comp1.StartupTime);
+            if (clippedAudio != null)
+                clippedAudio.Value.Component.Flags |= AudioFlags.NoOcclusion;
+        }
+
+        // Offset the start by buffer range just to avoid overlap.
+        // Move main shuttle to FTL
+        var ftlStart = new EntityCoordinates(ftlMap, new Vector2(_index + width / 2f, 0f) - shuttleCenter);
+        // Store the matrix for the grid prior to movement. This means any entities we need to leave behind we can make sure their positions are updated.
+        // Setting the entity to map directly may run grid traversal (at least at time of writing this).
+        var oldMapUid = xform.MapUid;
+        var oldGridMatrix = _transform.GetWorldMatrix(xform);
+        // Move main shuttle to FTL and set its rotation to zero
+        _transform.SetCoordinates(entity.Owner, ftlStart);
+        _transform.SetWorldRotation(entity.Owner, Angle.Zero);
+        LeaveNoFTLBehind((entity.Owner, xform), oldGridMatrix, oldMapUid);
+
+        // Reset rotation so they always face the same direction.
+        _transform.SetLocalRotation(entity.Owner, Angle.Zero, xform);
+        _index += width + Buffer;
+
+        // Frontier: rollover coordinates
+        if (_index > MaxCoord)
+            _index -= CoordRollover;
+        // End Frontier
+
+        // Move all docked shuttles maintaining their relative positions
+        foreach (var dockedUid in dockedShuttles)
+        {
+            if (dockedUid == uid) continue;
+            var dockedXform = _xformQuery.GetComponent(dockedUid);
+            var dockedOldMapUid = dockedXform.MapUid;
+            var dockedOldGridMatrix = _transform.GetWorldMatrix(dockedXform);
+            var (relativePos, relativeRot) = relativeTransforms[dockedUid];
+            var mainPos = _transform.GetWorldPosition(uid);
+            var mainRot = _transform.GetWorldRotation(uid);
+            // Apply the same relative transform in FTL space
+            // We need to rotate the relative position by the main shuttle's new rotation
+            var rotatedRelativePos = mainRot.RotateVec(relativePos);
+            var newPos = mainPos + rotatedRelativePos;
+            var newRot = mainRot + relativeRot;
+            // Ensure we move to the same map as the main shuttle
+            _transform.SetParent(dockedUid, dockedXform, ftlMap);
+            _transform.SetWorldRotationNoLerp(dockedUid, newRot);
+            _transform.SetWorldPosition(dockedUid, newPos);
+            LeaveNoFTLBehind((dockedUid, dockedXform), dockedOldGridMatrix, dockedOldMapUid);
+
+            // Add FTL component to the docked shuttle and link it to the main shuttle
+            var dockedComp = EnsureComp<FTLComponent>(dockedUid);
+            dockedComp.LinkedShuttle = uid;
+            dockedComp.State = FTLState.Travelling;
+            dockedComp.TargetAngle = comp.TargetAngle + relativeRot;
+
+            if (TryComp<PhysicsComponent>(dockedUid, out var dockedBody))
+            {
+                Enable(dockedUid, component: dockedBody);
+                _physics.SetLinearVelocity(dockedUid, new Vector2(0f, 20f), body: dockedBody);
+                _physics.SetAngularVelocity(dockedUid, 0f, body: dockedBody);
+            }
+            _dockSystem.RedockDocks(dockedUid);
+
+            // Refresh consoles for this docked shuttle as well
+            _console.RefreshShuttleConsoles(dockedUid);
+        }
+
+        comp.StateTime = StartEndTime.FromCurTime(_gameTiming, comp.TravelTime - DefaultArrivalTime);
+
+        Enable(uid, component: body);
+        _physics.SetLinearVelocity(uid, new Vector2(0f, 20f), body: body);
+        _physics.SetAngularVelocity(uid, 0f, body: body);
+
+        _dockSystem.SetDockBolts(uid, true);
+        _console.RefreshShuttleConsoles(uid);
+
+        var ev = new FTLStartedEvent(uid, comp.TargetCoordinates, fromMapUid, fromMatrix, fromRotation);
+        RaiseLocalEvent(uid, ref ev, true);
+
+        // Triad: the landing marker used to spawn at the Travelling -> Arriving transition, which gave
+        // anyone standing on the target only shuttle.arrival_time to move, 5 seconds by default. A
+        // shuttle on the FTL map is already committed, there is no way to abort a jump once it is under
+        // way, so the destination is known and final from here. Spawning the marker now warns for the
+        // whole travel leg instead of the last few seconds of it.
+        if (comp.VisualizerProto != null && comp.VisualizerEntity == null)
+        {
+            comp.VisualizerEntity = SpawnAttachedTo(entity.Comp1.VisualizerProto, entity.Comp1.TargetCoordinates);
+            DebugTools.Assert(Transform(comp.VisualizerEntity.Value).ParentUid == entity.Comp1.TargetCoordinates.EntityId);
+            var visuals = Comp<FtlVisualizerComponent>(comp.VisualizerEntity.Value);
+            visuals.Grid = entity.Owner;
+            Dirty(comp.VisualizerEntity.Value, visuals);
+            _transform.SetLocalRotation(comp.VisualizerEntity.Value, comp.TargetAngle);
+            _pvs.AddGlobalOverride(comp.VisualizerEntity.Value);
+        }
+
+
+        // Audio
+        var wowdio = _audio.PlayPvs(comp.TravelSound, uid);
+        comp.TravelStream = wowdio?.Entity;
+        _audio.SetGridAudio(wowdio);
     }
 }
