@@ -420,9 +420,15 @@ public sealed class PublicTransitSystem : EntitySystem
         if (route.GridStops.Count <= 0)
             return false;
 
-        // If not in array, move to first item (-1 to 0).  If in array, move to next item (if last, revert to first).
-        var currentIndex = route.GridStops.IndexOfValue(currentGrid);
-        nextGrid = route.GridStops.GetValueAtIndex((currentIndex + 1) % route.GridStops.Count);
+        // A stop that bothered to mark a berth gets used at that berth or not at all. GetDockingConfig
+        // returns the best config it can find, tagged or otherwise, so a station with dozens of ordinary
+        // shuttle airlocks answers "yes, somewhere" even when the bus bay itself does not fit the bus.
+        // Priority sorts first, so a non-priority winner proves no config reaches the marked berth.
+        if (tagged > 0 && !_dockSystem.IsConfigPriority(config, BerthTag))
+        {
+            Log.Info($"Berth check failed for {ToPrettyString(station)}: {tagged} tagged berth(s) present but no config reaches one (best config docks at {string.Join(", ", config.Docks.Select(d => d.StationDockUid))}).");
+            return false;
+        }
 
         return true;
     }
