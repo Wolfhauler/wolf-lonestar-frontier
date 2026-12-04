@@ -66,15 +66,7 @@ public sealed partial class LoadoutGroupContainer : BoxContainer
 
         LoadoutsContainer.DisposeAllChildren();
 
-        var loadoutIds = new HashSet<ProtoId<LoadoutPrototype>>(_groupProto.Loadouts);
-        foreach (var subgroupId in _groupProto.Subgroups)
-        {
-            if (!protoMan.TryIndex(subgroupId, out var subgroup))
-                continue;
-
-            foreach (var loadoutId in subgroup.Loadouts)
-                loadoutIds.Add(loadoutId);
-        }
+        var loadoutIds = _groupProto.GetAllLoadouts(protoMan); // LoneStar: subgroup recursion
 
         // Skip missing or hidden loadouts before grouping.
         var validProtos = loadoutIds

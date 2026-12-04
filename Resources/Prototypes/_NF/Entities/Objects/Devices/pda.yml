@@ -451,6 +451,7 @@
   parent: PiratePDA
   id: NFShantymanPDA
   name: shantyman PDA
+  abstract: true # LoneStar
   description: It's pirate party time!
   suffix: Frontier
   components:
@@ -477,6 +478,7 @@
 - type: entity
   parent: NFShantymanPDA
   id: NFCaptainShantymanPDA
+  abstract: true # LoneStar
   components:
   - type: Pda
     id: NFPirateCaptainIDCard
@@ -484,6 +486,7 @@
 - type: entity
   parent: NFShantymanPDA
   id: NFFirstMateShantymanPDA
+  abstract: true # LoneStar
   components:
   - type: Pda
     id: NFPirateFirstMateIDCard
